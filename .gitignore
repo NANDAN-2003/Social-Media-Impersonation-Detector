@@ -1,0 +1,26 @@
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+instance/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python cache & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Runtime uploads & temporary scraped files
+static/uploads/*
+!static/uploads/.gitkeep
+static/scraped/*
+!static/scraped/.gitkeep
+
+# OS files
+.DS_Store
+Thumbs.db

@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+
+{% block title %}Settings — SentinelID{% endblock %}
+{% block breadcrumbs %}<a href="{{ url_for('index') }}">Dashboard</a> <span>/</span> <span>Settings</span>{% endblock %}
+{% block page_title %}Platform &amp; Matching Settings{% endblock %}
+
+{% block content %}
+<div class="section-header">
+  <div>
+    <h2 class="section-title">Application Preferences</h2>
+    <p class="section-sub">Configure default appearance, detection mode, similarity thresholds, and privacy retention behavior.</p>
+  </div>
+</div>
+
+{% if saved %}
+  <div class="alert alert-success" role="status">Settings saved and persisted to local configuration store.</div>
+{% endif %}
+
+<form method="POST" action="{{ url_for('settings') }}" class="grid-2" style="align-items: start;">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+
+  <div class="card">
+    <h3 class="card-title" style="margin-bottom: 14px;">Appearance &amp; Defaults</h3>
+
+    <div class="form-group">
+      <label class="form-label" for="theme">Interface Theme</label>
+      <select class="form-control" id="theme" name="theme">
+        <option value="dark" {{ 'selected' if settings_obj.theme == 'dark' else '' }}>Dark SOC Theme (Default)</option>
+        <option value="light" {{ 'selected' if settings_obj.theme == 'light' else '' }}>Light Theme</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label class="form-label" for="default_mode">Default Investigation Mode</label>
+      <select class="form-control" id="default_mode" name="default_mode">
+        <option value="combined" {{ 'selected' if settings_obj.default_mode == 'combined' else '' }}>Name + Image Search</option>
+        <option value="name_only" {{ 'selected' if settings_obj.default_mode == 'name_only' else '' }}>Name-Based Search</option>
+        <option value="image_only" {{ 'selected' if settings_obj.default_mode == 'image_only' else '' }}>Image-Based Search</option>
+        <option value="username_only" {{ 'selected' if settings_obj.default_mode == 'username_only' else '' }}>Username Search</option>
+        <option value="advanced" {{ 'selected' if settings_obj.default_mode == 'advanced' else '' }}>Advanced Custom</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <label class="form-label" for="default_strategy">Default Matching Strategy</label>
+      <select class="form-control" id="default_strategy" name="default_strategy">
+        <option value="fuzzy" {{ 'selected' if settings_obj.default_strategy == 'fuzzy' else '' }}>Fuzzy Matching</option>
+        <option value="exact" {{ 'selected' if settings_obj.default_strategy == 'exact' else '' }}>Exact Matching</option>
+      </select>
+    </div>
+
+    <div class="form-group">
+      <span class="form-label">Default Supported Platforms</span>
+      <div class="platform-pills">
+        <label class="platform-pill"><input type="checkbox" name="default_platforms" value="instagram" {{ 'checked' if 'instagram' in settings_obj.default_platforms else '' }}> Instagram</label>
+        <label class="platform-pill"><input type="checkbox" name="default_platforms" value="facebook" {{ 'checked' if 'facebook' in settings_obj.default_platforms else '' }}> Facebook</label>
+        <label class="platform-pill"><input type="checkbox" name="default_platforms" value="twitter" {{ 'checked' if 'twitter' in settings_obj.default_platforms else '' }}> X / Twitter</label>
+        <label class="platform-pill"><input type="checkbox" name="default_platforms" value="linkedin" {{ 'checked' if 'linkedin' in settings_obj.default_platforms else '' }}> LinkedIn</label>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 class="card-title" style="margin-bottom: 14px;">Matching Preferences &amp; Privacy</h3>
+
+    <div class="grid-2">
+      <div class="form-group">
+        <label class="form-label" for="name_threshold">Name Threshold (%)</label>
+        <input type="number" class="form-control" id="name_threshold" name="name_threshold" value="{{ settings_obj.name_threshold|int }}" min="10" max="100" step="5">
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="username_threshold">Username Threshold (%)</label>
+        <input type="number" class="form-control" id="username_threshold" name="username_threshold" value="{{ settings_obj.username_threshold|int }}" min="10" max="100" step="5">
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="image_threshold">Image Threshold (%)</label>
+        <input type="number" class="form-control" id="image_threshold" name="image_threshold" value="{{ settings_obj.image_threshold|int }}" min="10" max="100" step="5">
+      </div>
+      <div class="form-group">
+        <label class="form-label" for="face_tolerance">Face Tolerance</label>
+        <input type="number" class="form-control" id="face_tolerance" name="face_tolerance" value="{{ settings_obj.face_tolerance }}" min="0.2" max="1.0" step="0.05">
+      </div>
+    </div>
+
+    <div class="form-group">
+      <div class="switch-row">
+        <div>
+          <div style="font-weight: 600;">Enable Facial Similarity by Default</div>
+          <div class="form-hint" style="margin: 0;">Isolated visual indicator; never claims definitive identity.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" name="enable_facial_similarity" {{ 'checked' if settings_obj.enable_facial_similarity else '' }}>
+          <span class="switch-slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <div class="switch-row">
+        <div>
+          <div style="font-weight: 600;">Automatic Temporary Image Cleanup</div>
+          <div class="form-hint" style="margin: 0;">Uploaded reference &amp; scraped images are deleted after each scan.</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" name="auto_cleanup_uploads" {{ 'checked' if settings_obj.auto_cleanup_uploads else '' }}>
+          <span class="switch-slider"></span>
+        </label>
+      </div>
+    </div>
+
+    <div class="form-group">
+      <label class="form-label" for="upload_retention_seconds">Fallback File Retention TTL (seconds)</label>
+      <input type="number" class="form-control" id="upload_retention_seconds" name="upload_retention_seconds" value="{{ settings_obj.upload_retention_seconds }}" min="60" max="86400">
+    </div>
+
+    <button type="submit" class="btn btn-primary" style="width: 100%;">Save Settings</button>
+  </div>
+</form>
+
+<!-- Read-only API & Integration Status -->
+<section class="card" style="margin-top: 18px;">
+  <h3 class="card-title" style="margin-bottom: 12px;">Configured Integrations (Environment Status)</h3>
+  <p class="form-hint" style="margin-top: 0;">Secrets and API keys are managed securely via <code>.env</code> and never exposed in the UI.</p>
+  <div class="grid-4">
+    <div class="meter-box">
+      <div class="meter-label"><span>SerpAPI Discovery</span><span class="badge {{ 'badge-nomatch' if capabilities.serpapi else 'badge-possible' }}">{{ 'Configured' if capabilities.serpapi else 'Unset' }}</span></div>
+    </div>
+    <div class="meter-box">
+      <div class="meter-label"><span>X Official API v2</span><span class="badge {{ 'badge-nomatch' if capabilities.x_official_api else 'badge-neutral' }}">{{ 'Configured' if capabilities.x_official_api else 'Unset' }}</span></div>
+    </div>
+    <div class="meter-box">
+      <div class="meter-label"><span>Face Embeddings</span><span class="badge {{ 'badge-nomatch' if capabilities.face_recognition else 'badge-possible' }}">{{ 'Ready' if capabilities.face_recognition else 'Unavailable' }}</span></div>
+    </div>
+    <div class="meter-box">
+      <div class="meter-label"><span>Max Upload Limit</span><strong>{{ (app_config.max_content_length // (1024 * 1024)) }} MB</strong></div>
+    </div>
+  </div>
+</section>
+{% endblock %}

@@ -1,0 +1,72 @@
+{% extends "base.html" %}
+
+{% block title %}Reports — SentinelID{% endblock %}
+{% block breadcrumbs %}<a href="{{ url_for('index') }}">Dashboard</a> <span>/</span> <span>Reports</span>{% endblock %}
+{% block page_title %}Evidence Reports{% endblock %}
+
+{% block content %}
+<div class="section-header">
+  <div>
+    <h2 class="section-title">Investigation Reports &amp; Exports</h2>
+    <p class="section-sub">Review completed scan summaries and export structured JSON or standalone HTML evidence packages.</p>
+  </div>
+</div>
+
+{% if jobs %}
+  <div style="display: flex; flex-direction: column; gap: 16px;">
+    {% for job in jobs %}
+      <article class="card">
+        <div class="card-header">
+          <div>
+            <h3 class="card-title">
+              {{ job.name }}
+              {% if job.username %}<span class="mono" style="color: var(--text-muted); font-weight: 500;">@{{ job.username }}</span>{% endif %}
+              <span class="badge badge-violet">{{ job.mode.replace('_', ' ')|title }}</span>
+            </h3>
+            <p class="form-hint" style="margin: 4px 0 0;">
+              Investigation <span class="mono">#{{ job.job_id }}</span> · Detected {{ job.detected_at }} · Sources: {{ job.sources_queried|join(', ') if job.sources_queried else 'None' }}
+            </p>
+          </div>
+          <div style="display: flex; flex-wrap: wrap; gap: 8px;">
+            <a href="{{ url_for('scan_view', job_id=job.job_id) }}" class="btn btn-secondary btn-sm">Open Results</a>
+            <a href="{{ url_for('export_json', job_id=job.job_id) }}" class="btn btn-secondary btn-sm">Export JSON</a>
+            <a href="{{ url_for('export_html', job_id=job.job_id) }}" class="btn btn-primary btn-sm">Export HTML</a>
+          </div>
+        </div>
+
+        <div class="grid-4">
+          <div class="meter-box">
+            <div class="meter-label"><span>Candidates</span><strong>{{ job.summary.total }}</strong></div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label"><span>Strong / Possible</span><strong>{{ job.summary.strong }} / {{ job.summary.possible }}</strong></div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label"><span>Suspected Cases</span><strong>{{ job.summary.suspected }}</strong></div>
+          </div>
+          <div class="meter-box">
+            <div class="meter-label"><span>Marked Legitimate</span><strong>{{ job.summary.legitimate }}</strong></div>
+          </div>
+        </div>
+
+        {% if job.results %}
+          <div style="margin-top: 12px; font-size: 0.84rem; color: var(--text-secondary);">
+            <strong>Top Candidates:</strong>
+            {% for r in job.results[:3] %}
+              <span class="badge badge-neutral" style="margin-left: 4px;">
+                {{ r.platform|title }}: {{ r.handle or r.display_name or 'Item' }} ({{ r.candidate_label }})
+              </span>
+            {% endfor %}
+          </div>
+        {% endif %}
+      </article>
+    {% endfor %}
+  </div>
+{% else %}
+  <div class="card empty-state">
+    <h3>No Completed Reports Available</h3>
+    <p>Run an investigation first to generate JSON and standalone HTML evidence reports.</p>
+    <a href="{{ url_for('investigate') }}" class="btn btn-primary">New Investigation</a>
+  </div>
+{% endif %}
+{% endblock %}

@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}About — SentinelID{% endblock %}
+{% block breadcrumbs %}<a href="{{ url_for('index') }}">Dashboard</a> <span>/</span> <span>About</span>{% endblock %}
+{% block page_title %}About &amp; Detection Methodology{% endblock %}
+
+{% block content %}
+<div class="grid-2">
+  <section class="card">
+    <h2 class="card-title" style="margin-bottom: 10px;">Multi-Signal Investigation Architecture</h2>
+    <p style="color: var(--text-secondary);">
+      SentinelID evaluates candidate social media profiles across independent identity indicators rather than treating a single score as proof of impersonation.
+    </p>
+    <ul style="color: var(--text-secondary); padding-left: 18px; line-height: 1.7;">
+      <li><strong>NameMatcher:</strong> Normalizes capitalization, punctuation, and spacing; supports exact, partial, abbreviated, and fuzzy comparisons.</li>
+      <li><strong>UsernameMatcher:</strong> Detects handle variations, impersonation modifiers (<code>_official</code>, <code>real</code>), and homoglyph substitutions.</li>
+      <li><strong>ImageMatcher:</strong> Combines exact byte/pixel digests with perceptual hashes (<code>pHash</code>, <code>dHash</code>, <code>aHash</code>) and center-cropped views to handle resizing and compression.</li>
+      <li><strong>FacialSimilarityMatcher:</strong> Isolated optional 128-d embedding comparison. Facial similarity never claims two profiles belong to the same person.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2 class="card-title" style="margin-bottom: 10px;">Security, Privacy &amp; Compliance Boundaries</h2>
+    <ul style="color: var(--text-secondary); padding-left: 18px; line-height: 1.7;">
+      <li><strong>No Access-Control Bypassing:</strong> The tool respects platform rate limits, login walls, and 2FA/CAPTCHA protections. Inaccessible accounts are explicitly marked as unavailable rather than fabricated.</li>
+      <li><strong>Minimal Data Retention:</strong> Uploaded reference images and retrieved avatars are validated via Pillow, stripped of EXIF metadata, and removed automatically after scan completion.</li>
+      <li><strong>SSRF &amp; Upload Protection:</strong> Strict domain allowlists, private/loopback IP blocking, CSRF tokens, and size limits guard backend processing.</li>
+      <li><strong>Analyst-in-the-Loop:</strong> Candidates are classified as <em>Strong</em>, <em>Possible</em>, <em>Weak</em>, or <em>No significant match</em> and require human review before any platform reporting action.</li>
+    </ul>
+  </section>
+</div>
+{% endblock %}

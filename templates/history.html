@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+
+{% block title %}Investigation History — SentinelID{% endblock %}
+{% block breadcrumbs %}<a href="{{ url_for('index') }}">Dashboard</a> <span>/</span> <span>Investigation History</span>{% endblock %}
+{% block page_title %}Investigation History{% endblock %}
+
+{% block content %}
+<div class="section-header">
+  <div>
+    <h2 class="section-title">Stored Investigations</h2>
+    <p class="section-sub">Search, filter, inspect, or remove investigations from the active session store.</p>
+  </div>
+  <a href="{{ url_for('investigate') }}" class="btn btn-primary">New Investigation</a>
+</div>
+
+<section class="card" data-table-container>
+  {% if jobs %}
+    <div class="toolbar">
+      <input type="search" class="form-control" placeholder="Search by target name, handle, or ID..." data-table-search>
+      <select class="form-control" data-table-filter-mode>
+        <option value="">All Modes</option>
+        <option value="name_only">Name-Only</option>
+        <option value="image_only">Image-Only</option>
+        <option value="combined">Name + Image</option>
+        <option value="username_only">Username</option>
+        <option value="advanced">Advanced</option>
+      </select>
+      <select class="form-control" data-table-filter-platform>
+        <option value="">All Platforms</option>
+        <option value="instagram">Instagram</option>
+        <option value="facebook">Facebook</option>
+        <option value="twitter">X / Twitter</option>
+        <option value="linkedin">LinkedIn</option>
+      </select>
+      <select class="form-control" data-table-filter-status>
+        <option value="">All Statuses</option>
+        <option value="completed">Completed</option>
+        <option value="analyzing">Analyzing</option>
+        <option value="searching">Searching</option>
+        <option value="failed">Failed</option>
+      </select>
+    </div>
+
+    <div class="table-wrap">
+      <table class="data-table" data-paginated="10">
+        <thead>
+          <tr>
+            <th data-sort-col="0">ID</th>
+            <th data-sort-col="1">Target Identity</th>
+            <th data-sort-col="2">Mode</th>
+            <th>Platforms</th>
+            <th data-sort-col="4">Candidates</th>
+            <th data-sort-col="5">Strong / Possible</th>
+            <th data-sort-col="6">Date</th>
+            <th data-sort-col="7">Status</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for job in jobs %}
+          <tr data-job-row="{{ job.job_id }}"
+              data-mode="{{ job.mode }}"
+              data-platforms="{{ job.platforms|join(',')|lower }}"
+              data-status="{{ job.status }}">
+            <td class="mono">#{{ job.job_id }}</td>
+            <td>
+              <strong>{{ job.name }}</strong>
+              {% if job.username %}<div class="mono" style="color: var(--text-muted); font-size: 0.78rem;">@{{ job.username }}</div>{% endif %}
+            </td>
+            <td><span class="badge badge-violet">{{ job.mode.replace('_', ' ')|title }}</span></td>
+            <td>{{ job.platforms|join(', ')|title if job.platforms else 'Default' }}</td>
+            <td>{{ job.summary.total }}</td>
+            <td>{{ job.summary.strong }} / {{ job.summary.possible }}</td>
+            <td>{{ job.detected_at }}</td>
+            <td>
+              <span class="badge {{ 'badge-nomatch' if job.status == 'completed' else ('badge-strong' if job.status == 'failed' else 'badge-weak') }}">
+                {{ job.status|title }}
+              </span>
+            </td>
+            <td>
+              <div style="display: flex; gap: 6px;">
+                <a href="{{ url_for('scan_view', job_id=job.job_id) }}" class="btn btn-secondary btn-sm">Inspect</a>
+                <button type="button" class="btn btn-danger btn-sm" data-delete-job="{{ job.job_id }}" data-delete-name="{{ job.name }}">Delete</button>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="toolbar" style="justify-content: flex-end; margin-top: 12px; margin-bottom: 0;" data-table-pager></div>
+  {% else %}
+    <div class="empty-state">
+      <h3>No History Recorded</h3>
+      <p>Completed and active investigations appear here for inspection and export.</p>
+      <a href="{{ url_for('investigate') }}" class="btn btn-primary">Start Investigation</a>
+    </div>
+  {% endif %}
+</section>
+
+<!-- Delete Confirmation Modal -->
+<div class="modal-backdrop" id="delete-modal" role="dialog" aria-modal="true" aria-labelledby="delete-modal-title" hidden>
+  <div class="modal-dialog" style="max-width: 440px;">
+    <h2 id="delete-modal-title" style="margin: 0 0 8px;">Delete Investigation?</h2>
+    <p id="delete-modal-msg" style="color: var(--text-secondary); margin: 0 0 18px;"></p>
+    <div style="display: flex; justify-content: flex-end; gap: 10px;">
+      <button type="button" class="btn btn-secondary btn-sm" id="delete-cancel-btn">Cancel</button>
+      <button type="button" class="btn btn-danger btn-sm" id="delete-confirm-btn">Confirm Delete</button>
+    </div>
+  </div>
+</div>
+{% endblock %}

@@ -1,0 +1,630 @@
+"""Social profile search, strict URL normalization, and candidate discovery."""
+
+from __future__ import annotations
+
+import logging
+import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, Optional, Tuple
+from urllib.parse import parse_qs, urlparse
+
+import requests
+
+from services.security import (
+    SecurityValidationError,
+    host_matches_domain,
+    redact_secrets,
+    validate_external_url,
+)
+
+logger = logging.getLogger(__name__)
+
+_INSTAGRAM_HOSTS = ("instagram.com", "www.instagram.com")
+_FACEBOOK_HOSTS = ("facebook.com", "www.facebook.com", "m.facebook.com", "mbasic.facebook.com")
+_TWITTER_HOSTS = ("twitter.com", "www.twitter.com", "x.com", "www.x.com")
+_LINKEDIN_HOSTS = ("linkedin.com", "www.linkedin.com")
+
+_INSTAGRAM_RESERVED = {
+    "explore",
+    "accounts",
+    "p",
+    "reel",
+    "reels",
+    "tv",
+    "stories",
+    "about",
+    "directory",
+    "legal",
+    "developer",
+    "static",
+    "oauth",
+    "privacy",
+}
+
+_FACEBOOK_RESERVED = {
+    "groups",
+    "events",
+    "watch",
+    "pages",
+    "marketplace",
+    "login",
+    "help",
+    "share",
+    "sharer",
+    "sharer.php",
+    "reel",
+    "reels",
+    "photo",
+    "photo.php",
+    "policies",
+    "privacy",
+    "stories",
+    "gaming",
+    "ads",
+}
+
+_TWITTER_RESERVED = {
+    "i",
+    "home",
+    "explore",
+    "search",
+    "login",
+    "logout",
+    "signup",
+    "intent",
+    "hashtag",
+    "settings",
+    "notifications",
+    "messages",
+    "compose",
+    "privacy",
+    "tos",
+}
+
+_LINKEDIN_RESERVED_PREFIXES = {"jobs", "posts", "pulse", "learning", "feed", "share", "legal"}
+
+
+class SearchError(RuntimeError):
+    """Raised when SerpAPI search fails or returns an API error."""
+
+
+@dataclass
+class SearchCandidate:
+    """Represents a discovered or manually supplied social media profile candidate."""
+
+    url: str
+    platform: str
+    handle: str = ""
+    title: str = ""
+    snippet: str = ""
+    source: str = "serpapi"
+    thumbnail_url: str = ""
+
+
+@dataclass
+class SearchExecutionResult:
+    """Structured discovery output tracking queried sources and partial warnings."""
+
+    candidates: List[SearchCandidate] = field(default_factory=list)
+    sources_queried: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)
+
+
+def _clean_path_parts(path: str) -> List[str]:
+    return [p for p in (path or "").strip("/").split("/") if p]
+
+
+def normalize_instagram_profile(url: str) -> Optional[Tuple[str, str]]:
+    """Return (canonical_url, handle) for an Instagram profile URL, or None."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if not host_matches_domain(parsed.hostname or "", _INSTAGRAM_HOSTS):
+        return None
+    parts = _clean_path_parts(parsed.path)
+    if len(parts) != 1:
+        return None
+    handle = parts[0]
+    if handle.lower() in _INSTAGRAM_RESERVED:
+        return None
+    if not re.match(r"^[a-zA-Z0-9._]{1,40}$", handle):
+        return None
+    return f"https://www.instagram.com/{handle}/", handle
+
+
+def normalize_facebook_profile(url: str) -> Optional[Tuple[str, str]]:
+    """Return (canonical_url, handle) for a Facebook profile/page URL, or None."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if not host_matches_domain(parsed.hostname or "", _FACEBOOK_HOSTS):
+        return None
+
+    parts = _clean_path_parts(parsed.path)
+    if not parts:
+        return None
+
+    first = parts[0].lower()
+    if first == "profile.php":
+        query_id = parse_qs(parsed.query).get("id", [""])[0].strip()
+        if query_id.isdigit():
+            return f"https://www.facebook.com/profile.php?id={query_id}", query_id
+        return None
+
+    if first in _FACEBOOK_RESERVED or len(parts) > 1:
+        # Allow /people/<name>/<id> URLs often indexed by Google
+        if first == "people" and len(parts) >= 2:
+            handle = parts[1]
+            suffix = "/".join(parts[1:3])
+            return f"https://www.facebook.com/people/{suffix}", handle
+        return None
+
+    handle = parts[0]
+    if not re.match(r"^[a-zA-Z0-9._-]{2,80}$", handle):
+        return None
+    return f"https://www.facebook.com/{handle}/", handle
+
+
+def normalize_twitter_profile(url: str) -> Optional[Tuple[str, str]]:
+    """Return (canonical_url, handle) for an X/Twitter profile URL, or None."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if not host_matches_domain(parsed.hostname or "", _TWITTER_HOSTS):
+        return None
+    parts = _clean_path_parts(parsed.path)
+    if len(parts) != 1:
+        return None
+    handle = parts[0].lstrip("@")
+    if handle.lower() in _TWITTER_RESERVED:
+        return None
+    if not re.match(r"^[a-zA-Z0-9_]{1,20}$", handle):
+        return None
+    return f"https://x.com/{handle}", handle
+
+
+def normalize_linkedin_profile(url: str) -> Optional[Tuple[str, str]]:
+    """Return (canonical_url, handle) for a LinkedIn profile/company URL, or None."""
+    parsed = urlparse((url or "").strip())
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if not host_matches_domain(parsed.hostname or "", _LINKEDIN_HOSTS):
+        return None
+    parts = _clean_path_parts(parsed.path)
+    if len(parts) < 2:
+        return None
+    section, slug = parts[0].lower(), parts[1]
+    if section in _LINKEDIN_RESERVED_PREFIXES:
+        return None
+    if section not in {"in", "pub", "company"}:
+        return None
+    return f"https://www.linkedin.com/{section}/{slug}", slug
+
+
+def classify_social_url(url: str) -> Optional[Tuple[str, str, str]]:
+    """Classify and normalize a social URL into (platform, canonical_url, handle)."""
+    for platform, normalizer in (
+        ("instagram", normalize_instagram_profile),
+        ("facebook", normalize_facebook_profile),
+        ("twitter", normalize_twitter_profile),
+        ("linkedin", normalize_linkedin_profile),
+    ):
+        res = normalizer(url)
+        if res is not None:
+            canonical_url, handle = res
+            return platform, canonical_url, handle
+    return None
+
+
+def filter_instagram_profiles(urls: Iterable[str]) -> List[str]:
+    """Return deduplicated, valid Instagram profile URLs."""
+    seen = set()
+    clean_urls: List[str] = []
+    for url in urls:
+        res = normalize_instagram_profile(url)
+        if res and res[0] not in seen:
+            seen.add(res[0])
+            clean_urls.append(res[0])
+    return clean_urls
+
+
+def filter_facebook_profiles(urls: Iterable[str]) -> List[str]:
+    """Return deduplicated, valid Facebook profile/page URLs."""
+    seen = set()
+    clean_urls: List[str] = []
+    for url in urls:
+        res = normalize_facebook_profile(url)
+        if res and res[0] not in seen:
+            seen.add(res[0])
+            clean_urls.append(res[0])
+    return clean_urls
+
+
+def parse_manual_profile_urls(raw_text: str, max_results: int = 10) -> List[SearchCandidate]:
+    """Parse newline- or comma-separated profile URLs submitted manually by the user."""
+    if not raw_text:
+        return []
+    tokens = re.split(r"[\r\n,]+", raw_text)
+    candidates: List[SearchCandidate] = []
+    seen = set()
+    for token in tokens:
+        url = token.strip()
+        if not url:
+            continue
+        classified = classify_social_url(url)
+        if not classified:
+            continue
+        platform, canonical_url, handle = classified
+        key = canonical_url.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            SearchCandidate(
+                url=canonical_url,
+                platform=platform,
+                handle=handle,
+                title=f"Manual URL ({handle})",
+                snippet="",
+                source="manual",
+            )
+        )
+        if len(candidates) >= max_results:
+            break
+    return candidates
+
+
+def build_search_query(
+    name: str, username: str = "", site_filter: str = "", strict_linkedin: bool = False
+) -> str:
+    """Build a targeted Google search query for one or more social platforms."""
+    terms = []
+    clean_name = (name or "").strip()
+    if clean_name:
+        terms.append(f'"{clean_name}"' if " " in clean_name else clean_name)
+        # If full name ends with a single-letter initial (e.g. "Devanandanan c"),
+        # include the longer root name on visual platforms so handles without initials match.
+        parts = [p for p in clean_name.split() if len(p) >= 4]
+        if not strict_linkedin and len(clean_name.split()) > 1 and len(parts) == 1:
+            terms.append(parts[0])
+
+    if not strict_linkedin and username.strip():
+        clean_handle = username.strip().lstrip("@")
+        if clean_handle and clean_handle.lower() != clean_name.lower():
+            terms.append(clean_handle)
+
+    deduped_terms = list(dict.fromkeys(terms))
+    subject = " OR ".join(deduped_terms) if len(deduped_terms) > 1 else (deduped_terms[0] if deduped_terms else "")
+    sites = site_filter or (
+        "site:facebook.com OR site:instagram.com OR site:twitter.com "
+        "OR site:x.com OR site:linkedin.com"
+    )
+    return f"({subject}) ({sites})" if subject else sites
+
+
+def _fetch_serpapi_platform_results(
+    query: str,
+    api_key: str,
+    num: int,
+    timeout: int,
+    http,
+    allowed_platform: Optional[str] = None,
+    cap: int = 4,
+) -> List[SearchCandidate]:
+    url = "https://serpapi.com/search.json"
+    params = {
+        "engine": "google",
+        "q": query,
+        "num": max(5, min(num, 15)),
+        "api_key": api_key,
+    }
+    try:
+        response = http.get(url, params=params, timeout=timeout)
+        response.raise_for_status()
+        data = response.json()
+    except requests.RequestException as exc:
+        safe_msg = redact_secrets(str(exc), [api_key])
+        logger.warning("SerpAPI request failed: %s", safe_msg)
+        raise SearchError(f"Search request failed: {safe_msg}") from exc
+    except ValueError as exc:
+        raise SearchError("Search provider returned invalid JSON.") from exc
+
+    if isinstance(data, dict) and data.get("error"):
+        raise SearchError(f"Search API error: {data['error']}")
+
+    candidates: List[SearchCandidate] = []
+    seen = set()
+    for result in data.get("organic_results", []):
+        raw_link = result.get("link", "")
+        classified = classify_social_url(raw_link)
+        if not classified:
+            continue
+        platform, canonical_url, handle = classified
+        if allowed_platform and platform != allowed_platform:
+            continue
+        key = canonical_url.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        candidates.append(
+            SearchCandidate(
+                url=canonical_url,
+                platform=platform,
+                handle=handle,
+                title=(result.get("title") or "").strip(),
+                snippet=(result.get("snippet") or "").strip(),
+                source="serpapi",
+            )
+        )
+        if len(candidates) >= cap:
+            break
+    return candidates
+
+
+def search_social_candidates(
+    name: str,
+    username: str = "",
+    api_key: str = "",
+    max_results: int = 12,
+    timeout: int = 12,
+    session: Optional[requests.Session] = None,
+    platforms: Optional[Iterable[str]] = None,
+) -> List[SearchCandidate]:
+    """Search Google via SerpAPI across selected social platforms cleanly."""
+    service = PlatformSearchService(api_key=api_key, timeout=timeout, session=session)
+    res = service.search_text_profiles(
+        name=name,
+        username=username,
+        platforms=platforms,
+        max_results=max_results,
+        raise_if_all_fail=True,
+    )
+    return res.candidates
+
+
+class PlatformSearchService:
+    """Unified discovery service supporting text discovery, reverse-image URL search, and manual URLs."""
+
+    _DEFAULT_PLATFORMS = ("instagram", "facebook", "twitter", "linkedin")
+    _PLATFORM_SPECS = {
+        "instagram": ("site:instagram.com", False, 4),
+        "facebook": ("site:facebook.com", False, 4),
+        "twitter": ("site:x.com OR site:twitter.com", False, 4),
+        "linkedin": ("site:linkedin.com", True, 2),
+    }
+
+    def __init__(
+        self,
+        api_key: str = "",
+        timeout: int = 12,
+        session: Optional[requests.Session] = None,
+    ) -> None:
+        self.api_key = (api_key or "").strip()
+        self.timeout = timeout
+        self.session = session
+
+    def _normalize_platforms(self, platforms: Optional[Iterable[str]]) -> List[str]:
+        if not platforms:
+            return list(self._DEFAULT_PLATFORMS)
+        selected = [p.strip().lower() for p in platforms if p and p.strip().lower() in self._PLATFORM_SPECS]
+        return selected or list(self._DEFAULT_PLATFORMS)
+
+    def search_text_profiles(
+        self,
+        name: str = "",
+        username: str = "",
+        platforms: Optional[Iterable[str]] = None,
+        max_results: int = 12,
+        raise_if_all_fail: bool = False,
+        username_only: bool = False,
+    ) -> SearchExecutionResult:
+        """Query SerpAPI across selected platforms without letting one platform crowd out others."""
+        if not self.api_key:
+            raise SearchError("SERPAPI_KEY is not configured in environment.")
+
+        selected = self._normalize_platforms(platforms)
+        http = self.session or requests
+        effective_name = "" if username_only else name
+
+        def _run_spec(plat: str) -> List[SearchCandidate]:
+            site_filter, strict_li, cap = self._PLATFORM_SPECS[plat]
+            q = build_search_query(
+                effective_name,
+                username,
+                site_filter=site_filter,
+                strict_linkedin=strict_li and not username_only,
+            )
+            return _fetch_serpapi_platform_results(
+                query=q,
+                api_key=self.api_key,
+                num=10,
+                timeout=self.timeout,
+                http=http,
+                allowed_platform=plat,
+                cap=cap,
+            )
+
+        per_platform: Dict[str, List[SearchCandidate]] = {}
+        sources_queried: List[str] = []
+        warnings: List[str] = []
+        errors: List[str] = []
+
+        if self.session is not None:
+            for plat in selected:
+                sources_queried.append(f"SerpAPI Google Search ({plat})")
+                try:
+                    per_platform[plat] = _run_spec(plat)
+                except SearchError as exc:
+                    errors.append(f"{plat}: {exc}")
+        else:
+            with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+                futures = {pool.submit(_run_spec, plat): plat for plat in selected}
+                for fut, plat in futures.items():
+                    sources_queried.append(f"SerpAPI Google Search ({plat})")
+                    try:
+                        per_platform[plat] = fut.result()
+                    except SearchError as exc:
+                        errors.append(f"{plat}: {exc}")
+
+        if len(errors) == len(selected) and errors:
+            if raise_if_all_fail:
+                raise SearchError(errors[0].split(": ", 1)[-1])
+            warnings.append(f"Web discovery failed across platforms: {errors[0]}")
+        elif errors:
+            warnings.append("Partial search errors: " + "; ".join(errors))
+
+        candidates: List[SearchCandidate] = []
+        seen = set()
+        idx = 0
+        while len(candidates) < max_results:
+            added_this_round = False
+            for plat in selected:
+                bucket = per_platform.get(plat, [])
+                if idx < len(bucket):
+                    cand = bucket[idx]
+                    key = cand.url.lower()
+                    if key not in seen:
+                        seen.add(key)
+                        candidates.append(cand)
+                        if len(candidates) >= max_results:
+                            break
+                    added_this_round = True
+            if not added_this_round:
+                break
+            idx += 1
+
+        return SearchExecutionResult(
+            candidates=candidates,
+            sources_queried=sources_queried,
+            warnings=warnings,
+        )
+
+    def search_reverse_image_url(
+        self,
+        image_url: str,
+        platforms: Optional[Iterable[str]] = None,
+        max_results: int = 12,
+    ) -> SearchExecutionResult:
+        """Query SerpAPI Google Reverse Image using a publicly accessible image URL."""
+        if not self.api_key:
+            return SearchExecutionResult(
+                candidates=[],
+                sources_queried=[],
+                warnings=["SERPAPI_KEY not configured for reverse-image web search."],
+            )
+        try:
+            safe_img_url = validate_external_url(
+                image_url,
+                allowed_domains=None,
+                require_https=False,
+                check_dns=(self.session is None),
+            )
+        except SecurityValidationError as exc:
+            return SearchExecutionResult(
+                candidates=[],
+                sources_queried=[],
+                warnings=[f"Invalid public reference image URL: {exc}"],
+            )
+
+        selected = set(self._normalize_platforms(platforms))
+        http = self.session or requests
+        sources_queried = ["SerpAPI Google Reverse Image"]
+        try:
+            resp = http.get(
+                "https://serpapi.com/search.json",
+                params={
+                    "engine": "google_reverse_image",
+                    "image_url": safe_img_url,
+                    "api_key": self.api_key,
+                },
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+        except requests.RequestException as exc:
+            safe_msg = redact_secrets(str(exc), [self.api_key])
+            return SearchExecutionResult(
+                candidates=[],
+                sources_queried=sources_queried,
+                warnings=[f"Reverse-image search failed: {safe_msg}"],
+            )
+        except ValueError:
+            return SearchExecutionResult(
+                candidates=[],
+                sources_queried=sources_queried,
+                warnings=["Reverse-image search returned invalid JSON."],
+            )
+
+        if isinstance(data, dict) and data.get("error"):
+            return SearchExecutionResult(
+                candidates=[],
+                sources_queried=sources_queried,
+                warnings=[f"Reverse-image API error: {data['error']}"],
+            )
+
+        raw_items = (
+            list(data.get("image_results", []))
+            + list(data.get("inline_images", []))
+            + list(data.get("organic_results", []))
+        )
+        candidates: List[SearchCandidate] = []
+        seen = set()
+        for item in raw_items:
+            raw_link = item.get("link") or item.get("source") or ""
+            classified = classify_social_url(raw_link)
+            if not classified:
+                continue
+            platform, canonical_url, handle = classified
+            if platform not in selected:
+                continue
+            key = canonical_url.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            candidates.append(
+                SearchCandidate(
+                    url=canonical_url,
+                    platform=platform,
+                    handle=handle,
+                    title=(item.get("title") or "").strip(),
+                    snippet=(item.get("snippet") or "").strip(),
+                    source="serpapi_reverse_image",
+                    thumbnail_url=(item.get("thumbnail") or "").strip(),
+                )
+            )
+            if len(candidates) >= max_results:
+                break
+
+        return SearchExecutionResult(
+            candidates=candidates,
+            sources_queried=sources_queried,
+            warnings=[],
+        )
+
+
+def search_social_links(
+    query: str,
+    api_key: str = "",
+    timeout: int = 12,
+) -> List[str]:
+    """Backwards-compatible helper returning filtered social profile URLs for a query."""
+    if not api_key:
+        return []
+    response = requests.get(
+        "https://serpapi.com/search.json",
+        params={"engine": "google", "q": query, "api_key": api_key},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    data = response.json()
+    links: List[str] = []
+    seen = set()
+    for result in data.get("organic_results", []):
+        classified = classify_social_url(result.get("link", ""))
+        if classified:
+            canonical = classified[1]
+            if canonical.lower() not in seen:
+                seen.add(canonical.lower())
+                links.append(canonical)
+    return links

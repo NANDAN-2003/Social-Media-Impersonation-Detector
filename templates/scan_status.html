@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+
+{% block title %}Investigation in Progress — SentinelID{% endblock %}
+{% block breadcrumbs %}<a href="{{ url_for('index') }}">Dashboard</a> <span>/</span> <span>Investigation Progress</span>{% endblock %}
+{% block page_title %}Running Investigation #{{ job.job_id }}{% endblock %}
+
+{% block content %}
+<div class="card" style="max-width: 680px; margin: 24px auto;" data-poll-url="{{ url_for('scan_status_api', job_id=job.job_id) }}">
+  <div class="card-header">
+    <div>
+      <h2 class="card-title">Analyzing Identity Signals</h2>
+      <p class="section-sub">
+        Target: <strong>{{ job.name }}</strong>
+        {% if job.username %}<span class="mono">@{{ job.username }}</span>{% endif %}
+        | Mode: <strong>{{ job.mode.replace('_', ' ')|title }}</strong>
+      </p>
+    </div>
+    <span class="badge badge-weak" id="job-status-badge">{{ job.status|title }}</span>
+  </div>
+
+  <p id="job-message" style="margin: 8px 0 12px; font-weight: 500;">{{ job.message }}</p>
+
+  <div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100">
+    <div class="progress-fill {{ 'indeterminate' if job.total == 0 else '' }}" id="progress-bar"
+         style="width: {{ ((job.processed / job.total) * 100) if job.total > 0 else 40 }}%;"></div>
+  </div>
+
+  <p id="job-progress" class="form-hint" style="margin-top: 10px;">
+    {% if job.total > 0 %}
+      Processed {{ job.processed }} of {{ job.total }} candidate profile(s)
+    {% else %}
+      Querying configured sources... (exact progress begins once candidates are collected)
+    {% endif %}
+  </p>
+
+  <div style="margin-top: 18px; display: flex; flex-direction: column; gap: 8px;" id="stage-checklist">
+    <div class="switch-row">
+      <span>1. Preparing investigation &amp; validating inputs</span>
+      <span class="badge badge-nomatch">Done</span>
+    </div>
+    <div class="switch-row">
+      <span>2. Searching configured sources</span>
+      <span class="badge {{ 'badge-nomatch' if job.status in ['analyzing', 'completed'] else 'badge-weak' }}" id="stage-search">
+        {{ 'Done' if job.status in ['analyzing', 'completed'] else 'Active' }}
+      </span>
+    </div>
+    <div class="switch-row">
+      <span>3. Processing candidate profiles &amp; comparing indicators</span>
+      <span class="badge {{ 'badge-weak' if job.status == 'analyzing' else ('badge-nomatch' if job.status == 'completed' else 'badge-neutral') }}" id="stage-analyze">
+        {{ 'Active' if job.status == 'analyzing' else ('Done' if job.status == 'completed' else 'Pending') }}
+      </span>
+    </div>
+    <div class="switch-row">
+      <span>4. Organizing results</span>
+      <span class="badge {{ 'badge-nomatch' if job.status == 'completed' else 'badge-neutral' }}">
+        {{ 'Done' if job.status == 'completed' else 'Pending' }}
+      </span>
+    </div>
+  </div>
+
+  <noscript>
+    <div style="margin-top: 16px;">
+      <a class="btn btn-primary" href="{{ url_for('scan_view', job_id=job.job_id) }}">Refresh Status</a>
+    </div>
+  </noscript>
+</div>
+{% endblock %}
