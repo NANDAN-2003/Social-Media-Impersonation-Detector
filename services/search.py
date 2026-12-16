@@ -29,6 +29,7 @@ _INSTAGRAM_RESERVED = {
     "explore",
     "accounts",
     "p",
+    "popular",
     "reel",
     "reels",
     "tv",
@@ -48,6 +49,7 @@ _FACEBOOK_RESERVED = {
     "watch",
     "pages",
     "marketplace",
+    "media",
     "login",
     "help",
     "share",
@@ -123,11 +125,20 @@ def normalize_instagram_profile(url: str) -> Optional[Tuple[str, str]]:
     if not host_matches_domain(parsed.hostname or "", _INSTAGRAM_HOSTS):
         return None
     parts = _clean_path_parts(parsed.path)
-    if len(parts) != 1:
+    if not parts:
         return None
     handle = parts[0]
     if handle.lower() in _INSTAGRAM_RESERVED:
         return None
+    if len(parts) > 1:
+        if len(parts) != 2 or parts[1].lower() not in {
+            "reels",
+            "tagged",
+            "channel",
+            "followers",
+            "following",
+        }:
+            return None
     if not re.match(r"^[a-zA-Z0-9._]{1,40}$", handle):
         return None
     return f"https://www.instagram.com/{handle}/", handle
@@ -152,13 +163,31 @@ def normalize_facebook_profile(url: str) -> Optional[Tuple[str, str]]:
             return f"https://www.facebook.com/profile.php?id={query_id}", query_id
         return None
 
-    if first in _FACEBOOK_RESERVED or len(parts) > 1:
-        # Allow /people/<name>/<id> URLs often indexed by Google
-        if first == "people" and len(parts) >= 2:
-            handle = parts[1]
-            suffix = "/".join(parts[1:3])
-            return f"https://www.facebook.com/people/{suffix}", handle
+    if first == "people" and len(parts) >= 2:
+        handle = parts[1]
+        suffix = "/".join(parts[1:3])
+        return f"https://www.facebook.com/people/{suffix}", handle
+
+    if first == "p" and len(parts) >= 2:
+        slug = parts[1]
+        if re.match(r"^[a-zA-Z0-9._-]{2,120}$", slug):
+            return f"https://www.facebook.com/p/{slug}/", slug
         return None
+
+    if first in _FACEBOOK_RESERVED:
+        return None
+
+    if len(parts) > 1:
+        if parts[1].lower() not in {
+            "posts",
+            "photos",
+            "albums",
+            "videos",
+            "about",
+            "reels",
+            "mentions",
+        }:
+            return None
 
     handle = parts[0]
     if not re.match(r"^[a-zA-Z0-9._-]{2,80}$", handle):
@@ -174,11 +203,20 @@ def normalize_twitter_profile(url: str) -> Optional[Tuple[str, str]]:
     if not host_matches_domain(parsed.hostname or "", _TWITTER_HOSTS):
         return None
     parts = _clean_path_parts(parsed.path)
-    if len(parts) != 1:
+    if not parts:
         return None
     handle = parts[0].lstrip("@")
     if handle.lower() in _TWITTER_RESERVED:
         return None
+    if len(parts) > 1:
+        if parts[1].lower() not in {
+            "status",
+            "with_replies",
+            "media",
+            "likes",
+            "highlights",
+        }:
+            return None
     if not re.match(r"^[a-zA-Z0-9_]{1,20}$", handle):
         return None
     return f"https://x.com/{handle}", handle
@@ -275,14 +313,31 @@ def parse_manual_profile_urls(raw_text: str, max_results: int = 10) -> List[Sear
     return candidates
 
 
+def _is_no_results_error(error_msg: str) -> bool:
+    """Return True when SerpAPI reports an empty Google result set rather than an API failure."""
+    lowered = (error_msg or "").strip().lower()
+    return (
+        "hasn't returned any results" in lowered
+        or "has not returned any results" in lowered
+        or "didn't match any" in lowered
+    )
+
+
 def build_search_query(
-    name: str, username: str = "", site_filter: str = "", strict_linkedin: bool = False
+    name: str,
+    username: str = "",
+    site_filter: str = "",
+    strict_linkedin: bool = False,
+    quote_name: bool = True,
 ) -> str:
     """Build a targeted Google search query for one or more social platforms."""
     terms = []
     clean_name = (name or "").strip()
     if clean_name:
-        terms.append(f'"{clean_name}"' if " " in clean_name else clean_name)
+        if quote_name and " " in clean_name:
+            terms.append(f'"{clean_name}"')
+        else:
+            terms.append(clean_name)
         # If full name ends with a single-letter initial (e.g. "Devanandanan c"),
         # include the longer root name on visual platforms so handles without initials match.
         parts = [p for p in clean_name.split() if len(p) >= 4]
@@ -295,12 +350,19 @@ def build_search_query(
             terms.append(clean_handle)
 
     deduped_terms = list(dict.fromkeys(terms))
-    subject = " OR ".join(deduped_terms) if len(deduped_terms) > 1 else (deduped_terms[0] if deduped_terms else "")
+    if len(deduped_terms) > 1:
+        subject = f"({' OR '.join(deduped_terms)})"
+    elif deduped_terms:
+        subject = deduped_terms[0]
+    else:
+        subject = ""
+
     sites = site_filter or (
         "site:facebook.com OR site:instagram.com OR site:twitter.com "
         "OR site:x.com OR site:linkedin.com"
     )
-    return f"({subject}) ({sites})" if subject else sites
+    sites_expr = f"({sites})" if " OR " in sites else sites
+    return f"{subject} {sites_expr}" if subject else sites_expr
 
 
 def _fetch_serpapi_platform_results(
@@ -331,7 +393,10 @@ def _fetch_serpapi_platform_results(
         raise SearchError("Search provider returned invalid JSON.") from exc
 
     if isinstance(data, dict) and data.get("error"):
-        raise SearchError(f"Search API error: {data['error']}")
+        err_msg = str(data["error"])
+        if _is_no_results_error(err_msg):
+            return []
+        raise SearchError(f"Search API error: {err_msg}")
 
     candidates: List[SearchCandidate] = []
     seen = set()
@@ -393,6 +458,12 @@ class PlatformSearchService:
         "twitter": ("site:x.com OR site:twitter.com", False, 4),
         "linkedin": ("site:linkedin.com", True, 2),
     }
+    _PLATFORM_KEYWORDS = {
+        "instagram": "instagram",
+        "facebook": "facebook",
+        "twitter": "twitter",
+        "linkedin": "linkedin",
+    }
 
     def __init__(
         self,
@@ -426,24 +497,107 @@ class PlatformSearchService:
         selected = self._normalize_platforms(platforms)
         http = self.session or requests
         effective_name = "" if username_only else name
+        effective_timeout = self.timeout if self.session is not None else max(self.timeout, 25)
+
+        def _build_keyword_queries(plat: str) -> List[str]:
+            kw = self._PLATFORM_KEYWORDS[plat]
+            clean_name = effective_name.strip()
+            clean_user = username.strip().lstrip("@")
+            queries: List[str] = []
+            if clean_name:
+                quoted = f'"{clean_name}"' if " " in clean_name else clean_name
+                queries.append(f"{quoted} {kw}")
+                if " " in clean_name:
+                    queries.append(f"{clean_name} {kw}")
+            if clean_user and clean_user.lower() != clean_name.lower():
+                queries.append(f"{clean_user} {kw}")
+            return list(dict.fromkeys(queries))
+
+        def _merge_unique(
+            target: List[SearchCandidate], incoming: List[SearchCandidate], cap: int
+        ) -> None:
+            seen_urls = {c.url.lower() for c in target}
+            for item in incoming:
+                key = item.url.lower()
+                if key not in seen_urls:
+                    seen_urls.add(key)
+                    target.append(item)
+                    if len(target) >= cap:
+                        break
 
         def _run_spec(plat: str) -> List[SearchCandidate]:
             site_filter, strict_li, cap = self._PLATFORM_SPECS[plat]
+            strict_flag = strict_li and not username_only
             q = build_search_query(
                 effective_name,
                 username,
                 site_filter=site_filter,
-                strict_linkedin=strict_li and not username_only,
+                strict_linkedin=strict_flag,
             )
-            return _fetch_serpapi_platform_results(
-                query=q,
-                api_key=self.api_key,
-                num=10,
-                timeout=self.timeout,
-                http=http,
-                allowed_platform=plat,
-                cap=cap,
-            )
+            results: List[SearchCandidate] = []
+            first_error: Optional[SearchError] = None
+            try:
+                results = _fetch_serpapi_platform_results(
+                    query=q,
+                    api_key=self.api_key,
+                    num=10,
+                    timeout=effective_timeout,
+                    http=http,
+                    allowed_platform=plat,
+                    cap=cap,
+                )
+            except SearchError as exc:
+                # Propagate real API errors (bad key, invalid JSON), but allow keyword fallback on timeout
+                if "Search API error:" in str(exc) or "invalid JSON" in str(exc):
+                    raise
+                first_error = exc
+
+            # If a strict quoted multi-word LinkedIn query returned nothing, retry unquoted once
+            if not results and first_error is None and strict_flag and " " in effective_name.strip():
+                fallback_q = build_search_query(
+                    effective_name,
+                    username,
+                    site_filter=site_filter,
+                    strict_linkedin=True,
+                    quote_name=False,
+                )
+                if fallback_q != q:
+                    results = _fetch_serpapi_platform_results(
+                        query=fallback_q,
+                        api_key=self.api_key,
+                        num=10,
+                        timeout=effective_timeout,
+                        http=http,
+                        allowed_platform=plat,
+                        cap=cap,
+                    )
+
+            # Fallback to plain keyword queries without site:/OR when Google suppresses site: operators
+            if not results:
+                for kw_q in _build_keyword_queries(plat):
+                    try:
+                        kw_hits = _fetch_serpapi_platform_results(
+                            query=kw_q,
+                            api_key=self.api_key,
+                            num=10,
+                            timeout=effective_timeout,
+                            http=http,
+                            allowed_platform=plat,
+                            cap=cap,
+                        )
+                        _merge_unique(results, kw_hits, cap)
+                        if len(results) >= cap:
+                            break
+                        # If primary name query found at least one hit and a handle query exists, run handle query too
+                        if results and len(results) >= 2 and plat == "linkedin":
+                            break
+                    except SearchError as exc:
+                        if first_error is None:
+                            first_error = exc
+                if not results and first_error is not None:
+                    raise first_error
+
+            return results
 
         per_platform: Dict[str, List[SearchCandidate]] = {}
         sources_queried: List[str] = []
@@ -557,10 +711,17 @@ class PlatformSearchService:
             )
 
         if isinstance(data, dict) and data.get("error"):
+            err_msg = str(data["error"])
+            if _is_no_results_error(err_msg):
+                return SearchExecutionResult(
+                    candidates=[],
+                    sources_queried=sources_queried,
+                    warnings=[],
+                )
             return SearchExecutionResult(
                 candidates=[],
                 sources_queried=sources_queried,
-                warnings=[f"Reverse-image API error: {data['error']}"],
+                warnings=[f"Reverse-image API error: {err_msg}"],
             )
 
         raw_items = (

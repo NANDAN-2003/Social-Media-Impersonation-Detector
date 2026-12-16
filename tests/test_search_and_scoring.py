@@ -11,7 +11,9 @@ from services.scoring import (
     assess_impersonation_risk,
 )
 from services.search import (
+    PlatformSearchService,
     SearchError,
+    build_search_query,
     filter_facebook_profiles,
     filter_instagram_profiles,
     parse_manual_profile_urls,
@@ -23,8 +25,10 @@ def test_url_filters_preserve_profiles_and_drop_noise():
     ig_urls = [
         "https://www.instagram.com/jane_doe/",
         "https://instagram.com/jane_doe",
+        "https://www.instagram.com/jane_doe/reels/",
         "https://www.instagram.com/explore/",
         "https://www.instagram.com/p/ABC123/",
+        "https://www.instagram.com/popular/jane-doe/",
         "https://evilinstagram.com/jane_doe/",
     ]
     assert filter_instagram_profiles(ig_urls) == ["https://www.instagram.com/jane_doe/"]
@@ -35,10 +39,13 @@ def test_url_filters_preserve_profiles_and_drop_noise():
         "https://www.facebook.com/login/",
         "https://m.facebook.com/janedoe.official",
         "https://www.facebook.com/janedoe.official/",
+        "https://www.facebook.com/janedoe.official/albums/12345/",
+        "https://www.facebook.com/p/Jane-Doe-61597154874923/",
     ]
     assert filter_facebook_profiles(fb_urls) == [
         "https://www.facebook.com/profile.php?id=123456789",
         "https://www.facebook.com/janedoe.official/",
+        "https://www.facebook.com/p/Jane-Doe-61597154874923/",
     ]
 
 
@@ -215,3 +222,113 @@ def test_multi_platform_search_balances_ig_fb_x_and_linkedin():
     assert "facebook" in platforms
     assert "twitter" in platforms
     assert platforms.count("linkedin") <= 2
+
+
+def test_empty_serpapi_results_do_not_emit_api_error_warning():
+    mock_session = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "error": "Google hasn't returned any results for this query."
+    }
+    mock_session.get.return_value = mock_resp
+
+    svc = PlatformSearchService(api_key="test_key", session=mock_session)
+    res = svc.search_text_profiles(
+        name="Devanandanan c",
+        username="nandan19",
+        platforms=["instagram", "linkedin"],
+    )
+    assert res.candidates == []
+    assert res.warnings == []
+
+    rev_res = svc.search_reverse_image_url(
+        "https://example.com/avatar.jpg",
+        platforms=["instagram"],
+    )
+    assert rev_res.candidates == []
+    assert rev_res.warnings == []
+
+
+def test_linkedin_strict_query_retries_unquoted_and_formats_site_cleanly():
+    assert (
+        build_search_query("Devanandanan c", "nandan19", site_filter="site:instagram.com")
+        == '("Devanandanan c" OR Devanandanan OR nandan19) site:instagram.com'
+    )
+
+    mock_session = MagicMock()
+    queries_seen = []
+
+    def _fake_get(_url, params=None, timeout=12):
+        q = params["q"]
+        queries_seen.append(q)
+        resp = MagicMock()
+        if '"Devanandanan c"' in q:
+            resp.json.return_value = {
+                "error": "Google hasn't returned any results for this query."
+            }
+        else:
+            resp.json.return_value = {
+                "organic_results": [
+                    {
+                        "link": "https://www.linkedin.com/in/devanandanan-c-1234abcd",
+                        "title": "Devanandanan Chandran | LinkedIn",
+                    }
+                ]
+            }
+        return resp
+
+    mock_session.get.side_effect = _fake_get
+    svc = PlatformSearchService(api_key="test_key", session=mock_session)
+    res = svc.search_text_profiles(
+        name="Devanandanan c",
+        username="nandan19",
+        platforms=["linkedin"],
+    )
+    assert len(queries_seen) == 2
+    assert '"Devanandanan c" site:linkedin.com' == queries_seen[0]
+    assert "Devanandanan c site:linkedin.com" == queries_seen[1]
+    assert len(res.candidates) == 1
+    assert res.candidates[0].platform == "linkedin"
+
+
+def test_keyword_fallback_recovers_profiles_when_site_operator_returns_empty():
+    mock_session = MagicMock()
+
+    def _fake_get(_url, params=None, timeout=12):
+        q = params["q"]
+        resp = MagicMock()
+        if "site:" in q:
+            resp.json.return_value = {"organic_results": []}
+        elif "twitter" in q:
+            resp.json.return_value = {
+                "organic_results": [
+                    {
+                        "link": "https://x.com/imVkohli/status/123456789",
+                        "title": "Virat Kohli on X",
+                    }
+                ]
+            }
+        elif "instagram" in q:
+            resp.json.return_value = {
+                "organic_results": [
+                    {
+                        "link": "https://www.instagram.com/virat.kohli/?hl=en",
+                        "title": "Virat Kohli (@virat.kohli) • Instagram",
+                    }
+                ]
+            }
+        else:
+            resp.json.return_value = {"organic_results": []}
+        return resp
+
+    mock_session.get.side_effect = _fake_get
+    svc = PlatformSearchService(api_key="test_key", session=mock_session)
+    res = svc.search_text_profiles(
+        name="Virat Kohli",
+        username="virat.kohli",
+        platforms=["instagram", "twitter"],
+    )
+    urls = [c.url for c in res.candidates]
+    assert "https://www.instagram.com/virat.kohli/" in urls
+    assert "https://x.com/imVkohli" in urls
+    assert res.warnings == []
