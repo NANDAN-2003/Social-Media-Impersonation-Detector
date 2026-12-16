@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import html
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict
+
+_SAFE_B64_RE = re.compile(r"^[A-Za-z0-9+/=\s]+$")
 
 PLATFORM_REPORTING_LINKS: Dict[str, Dict[str, str]] = {
     "instagram": {
@@ -135,9 +138,17 @@ def build_html_report(job_data: Dict[str, Any]) -> str:
             if item.get("analyst_notes")
             else ""
         )
+        raw_avatar_b64 = item.get("scraped_image_b64") or ""
+        avatar_html = (
+            f'<img src="data:image/jpeg;base64,{raw_avatar_b64.strip()}" alt="Candidate avatar" '
+            f'style="width:56px;height:56px;border-radius:50%;object-fit:cover;border:1px solid #cbd5e1;float:right;">'
+            if raw_avatar_b64 and _SAFE_B64_RE.match(raw_avatar_b64)
+            else ""
+        )
         cards.append(
             f"""
             <div class="card">
+              {avatar_html}
               <h3>{esc(item.get('platform', '').title())} — {esc(item.get('candidate_label', 'Weak candidate'))} (Confidence: {esc(score_str)})</h3>
               <p><strong>URL:</strong> <a href="{esc(item.get('url', ''))}">{esc(item.get('url', '') or 'Direct Upload')}</a></p>
               <p><strong>Handle:</strong> {esc(item.get('handle') or 'Unknown')} | <strong>Method:</strong> {esc(item.get('detection_method', ''))} | <strong>Review:</strong> {esc(item.get('review_status', 'unreviewed'))} | <strong>Data Status:</strong> {esc(item.get('scrape_status', 'unknown'))}</p>
@@ -151,6 +162,17 @@ def build_html_report(job_data: Dict[str, Any]) -> str:
             """
         )
 
+    ref_b64 = job_data.get("uploaded_image_b64") or ""
+    ref_mime = job_data.get("uploaded_image_mime") or "image/jpeg"
+    if ref_mime not in {"image/jpeg", "image/png", "image/webp"}:
+        ref_mime = "image/jpeg"
+    ref_preview_html = (
+        f'<div style="margin:12px 0;"><strong>Reference Image:</strong><br>'
+        f'<img src="data:{ref_mime};base64,{ref_b64.strip()}" alt="Reference image" '
+        f'style="width:68px;height:68px;border-radius:8px;object-fit:cover;border:1px solid #cbd5e1;margin-top:4px;"></div>'
+        if ref_b64 and _SAFE_B64_RE.match(ref_b64)
+        else ""
+    )
     body_cards = "\n".join(cards) if cards else "<p>No candidate accounts found.</p>"
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -160,7 +182,7 @@ def build_html_report(job_data: Dict[str, Any]) -> str:
 <style>
   body {{ font-family: Arial, sans-serif; margin: 32px; color: #1f2937; }}
   .disclaimer {{ background: #fef3c7; border: 1px solid #f59e0b; padding: 12px 16px; border-radius: 6px; margin-bottom: 20px; }}
-  .card {{ border: 1px solid #d1d5db; border-radius: 8px; padding: 16px; margin-bottom: 16px; }}
+  .card {{ border: 1px solid #d1d5db; border-radius: 8px; padding: 16px; margin-bottom: 16px; overflow: hidden; }}
   h1, h2 {{ color: #1b5e20; }}
   .caution {{ color: #4b5563; }}
 </style>
@@ -169,6 +191,7 @@ def build_html_report(job_data: Dict[str, Any]) -> str:
   <h1>Social Media Impersonation Investigation Report</h1>
   <p><strong>Subject Name:</strong> {esc(job_data.get('name', ''))} | <strong>Handle:</strong> {esc(job_data.get('username') or 'N/A')} | <strong>Mode:</strong> {esc(job_data.get('mode', ''))} | <strong>Generated:</strong> {esc(generated)}</p>
   <p><strong>Sources Queried:</strong> {esc(sources)}</p>
+  {ref_preview_html}
   <div class="disclaimer">
     <strong>Disclaimer:</strong> Automated similarity indicators only. High scores do not prove impersonation; verify directly before taking action.
   </div>

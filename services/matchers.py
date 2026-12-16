@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -33,6 +34,27 @@ _LEET_MAP = str.maketrans({
     "7": "t",
     "$": "s",
 })
+
+_UNICODE_CONFUSABLES = str.maketrans({
+    # Cyrillic lookalikes
+    "а": "a", "е": "e", "ё": "e", "і": "i", "ї": "i", "о": "o",
+    "р": "p", "с": "c", "у": "y", "х": "x", "к": "k", "м": "m",
+    "т": "t", "в": "b", "н": "h",
+    # Greek lookalikes
+    "α": "a", "β": "b", "ε": "e", "ι": "i", "κ": "k", "μ": "m",
+    "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "y", "χ": "x",
+})
+
+
+def _fold_confusables(text: str) -> Tuple[str, bool]:
+    """Normalize NFKC/accents and map Cyrillic/Greek confusable characters to ASCII."""
+    raw = (text or "").strip().lower()
+    nfkc = unicodedata.normalize("NFKC", raw)
+    mapped = nfkc.translate(_UNICODE_CONFUSABLES)
+    decomposed = unicodedata.normalize("NFKD", mapped)
+    ascii_folded = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    changed = ascii_folded != raw and any(ord(ch) > 127 for ch in raw)
+    return ascii_folded, changed
 
 
 @dataclass
@@ -241,8 +263,9 @@ class UsernameMatcher:
     def match(
         self, legit_username: str, legit_name: str, candidate_handle: str
     ) -> UsernameMatchResult:
-        cand_raw = (candidate_handle or "").strip().lstrip("@").lower()
-        cand_clean = re.sub(r"-[0-9a-f]{6,}$", "", cand_raw)
+        cand_raw_orig = (candidate_handle or "").strip().lstrip("@").lower()
+        cand_folded, unicode_homoglyph = _fold_confusables(cand_raw_orig)
+        cand_clean = re.sub(r"-[0-9a-f]{6,}$", "", cand_folded)
         if not cand_clean:
             return UsernameMatchResult(
                 score=None,
@@ -252,7 +275,8 @@ class UsernameMatcher:
                 explanation="Candidate username unavailable.",
             )
 
-        explicit_handle = (legit_username or "").strip().lstrip("@").lower()
+        explicit_raw, _ = _fold_confusables((legit_username or "").strip().lstrip("@").lower())
+        explicit_handle = explicit_raw
         targets: List[str] = []
         if explicit_handle:
             targets.append(explicit_handle)
@@ -326,7 +350,7 @@ class UsernameMatcher:
 
         score = round(min(100.0, best_score), 1)
         flags: List[str] = []
-        if leet_flagged:
+        if leet_flagged or unicode_homoglyph:
             flags.append("Possible lookalike/homoglyph character substitution in handle")
         if used_affix_strip:
             flags.extend(affix_flags)
@@ -335,7 +359,7 @@ class UsernameMatcher:
         if not is_match:
             match_type = "none"
             explanation = f"Low handle similarity ({score}% < {self.threshold}%) for '@{candidate_handle}'."
-        elif used_affix_strip or leet_flagged:
+        elif used_affix_strip or leet_flagged or unicode_homoglyph:
             match_type = "variation"
             explanation = (
                 f"Handle '@{candidate_handle}' resembles variation of '{best_target}' ({score}%)."

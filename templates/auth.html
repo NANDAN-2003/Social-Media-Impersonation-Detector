@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ 'Create Account' if mode == 'register' else 'Sign In' }} — SentinelID</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+  <script>
+    (function () {
+      const saved = localStorage.getItem("sentinel_theme");
+      if (saved === "light" || saved === "dark") {
+        document.documentElement.setAttribute("data-theme", saved);
+      }
+    })();
+  </script>
+</head>
+<body>
+  <main style="min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;">
+    <section class="card" style="width: 100%; max-width: 440px; padding: 28px;">
+      <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 18px;">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <circle cx="12" cy="11" r="3"/>
+          </svg>
+        </div>
+        <div>
+          <h1 style="margin: 0; font-size: 1.25rem;">SentinelID</h1>
+          <p class="form-hint" style="margin: 0;">Private Analyst Workspace — {{ 'Create Account' if mode == 'register' else 'Sign In' }}</p>
+        </div>
+      </div>
+
+      {% if error %}
+        <div class="alert alert-danger" role="alert">{{ error }}</div>
+      {% endif %}
+
+      <form method="POST" action="{{ url_for('register') if mode == 'register' else url_for('login') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        {% if next_url %}
+          <input type="hidden" name="next" value="{{ next_url }}">
+        {% endif %}
+
+        <div class="form-group">
+          <label class="form-label" for="username">Username</label>
+          <input type="text" class="form-control" id="username" name="username" required minlength="3" maxlength="32"
+                 autocomplete="username" placeholder="e.g. analyst_nandan" value="{{ submitted_username|default('') }}">
+        </div>
+
+        <div class="form-group">
+          <label class="form-label" for="password">Password</label>
+          <input type="password" class="form-control" id="password" name="password" required minlength="8" maxlength="128"
+                 autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}"
+                 placeholder="{{ 'At least 8 characters' if mode == 'register' else 'Enter your password' }}">
+        </div>
+
+        {% if mode == 'register' %}
+          <div class="form-group">
+            <label class="form-label" for="confirm_password">Confirm Password</label>
+            <input type="password" class="form-control" id="confirm_password" name="confirm_password" required minlength="8" maxlength="128"
+                   autocomplete="new-password" placeholder="Re-enter your password">
+          </div>
+        {% endif %}
+
+        <button type="submit" class="btn btn-primary" style="width: 100%; margin-top: 6px;">
+          {{ 'Create Private Account' if mode == 'register' else 'Sign In' }}
+        </button>
+      </form>
+
+      <div style="margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border-subtle); text-align: center; font-size: 0.88rem; color: var(--text-secondary);">
+        {% if mode == 'register' %}
+          Already have an account? <a href="{{ url_for('login') }}">Sign in</a>
+        {% else %}
+          Need a private investigation workspace? <a href="{{ url_for('register') }}">Create an account</a>
+        {% endif %}
+      </div>
+    </section>
+  </main>
+</body>
+</html>

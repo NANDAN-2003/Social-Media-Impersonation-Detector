@@ -23,8 +23,10 @@ def _test_config(tmp_path: Path) -> AppConfig:
         scraped_folder=tmp_path / "scraped",
         secret_key="test-secret-key",
         wtf_csrf_enabled=False,
+        require_auth=False,
         serpapi_key="",
         enable_selenium_scraping=False,
+        enable_public_metadata_fetch=False,
     )
 
 

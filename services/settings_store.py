@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import threading
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
@@ -43,25 +45,28 @@ class SettingsStore:
 
     def __init__(self, settings_path: Path) -> None:
         self.settings_path = settings_path
+        self._lock = threading.Lock()
 
     def load(self) -> UserSettings:
-        if not self.settings_path.exists():
-            return UserSettings()
-        try:
-            raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
+        with self._lock:
+            if not self.settings_path.exists():
                 return UserSettings()
-            return self._sanitize(raw)
-        except (OSError, ValueError) as exc:
-            logger.warning("Failed to load settings.json (%s); using defaults.", exc)
-            return UserSettings()
+            try:
+                raw = json.loads(self.settings_path.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    return UserSettings()
+                return self._sanitize(raw)
+            except (OSError, ValueError) as exc:
+                logger.warning("Failed to load settings.json (%s); using defaults.", exc)
+                return UserSettings()
 
     def save(self, data: Dict[str, Any]) -> UserSettings:
         clean = self._sanitize(data)
-        self.settings_path.parent.mkdir(parents=True, exist_ok=True)
-        self.settings_path.write_text(
-            json.dumps(clean.to_dict(), indent=2), encoding="utf-8"
-        )
+        with self._lock:
+            self.settings_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.settings_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(clean.to_dict(), indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.settings_path)
         return clean
 
     def _sanitize(self, raw: Dict[str, Any]) -> UserSettings:

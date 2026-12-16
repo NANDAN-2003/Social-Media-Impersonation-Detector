@@ -174,8 +174,10 @@ def test_flask_modes_validation_and_review_endpoint(tmp_path: Path):
         scraped_folder=tmp_path / "scraped",
         secret_key="test-secret",
         wtf_csrf_enabled=False,
+        require_auth=False,
         serpapi_key="",
         enable_selenium_scraping=False,
+        enable_public_metadata_fetch=False,
     )
     app = create_app(cfg)
     client = app.test_client()
@@ -230,3 +232,25 @@ def test_flask_modes_validation_and_review_endpoint(tmp_path: Path):
     )
     assert rev.status_code == 200
     assert rev.get_json()["review_status"] == "suspected"
+
+
+def test_unicode_homoglyph_and_mirrored_image_detection(tmp_path: Path):
+    # Cyrillic 'а' and 'е' inside 'jаnеdoe_official'
+    um = UsernameMatcher(strategy="fuzzy", threshold=70.0)
+    cyrillic_res = um.match("janedoe", "Jane Doe", "j\u0430n\u0435doe_official")
+    assert cyrillic_res.is_match is True
+    assert cyrillic_res.match_type == "variation"
+    assert any("homoglyph" in f.lower() for f in cyrillic_res.flags)
+
+    # Horizontally mirrored / flipped avatar still matches
+    from PIL import ImageOps
+
+    orig = tmp_path / "orig.png"
+    mirrored = tmp_path / "mirrored.png"
+    _make_patterned_image(orig, size=(120, 120))
+    with Image.open(orig) as im:
+        ImageOps.mirror(im).save(mirrored, format="PNG")
+
+    res = ImageMatcher(threshold=70.0, strategy="fuzzy").compare(orig, mirrored)
+    assert res.is_match is True
+    assert (res.crop_resilient_score or 0.0) >= 70.0

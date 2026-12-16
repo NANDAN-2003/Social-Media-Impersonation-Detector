@@ -138,11 +138,16 @@ class TwitterScraper(BasePlatformScraper):
                 pass
 
             img_elements = driver.find_elements(
-                By.XPATH, "//img[contains(@src, 'profile_images')]"
+                By.XPATH,
+                "//div[@data-testid='primaryColumn']//a[contains(@href, '/photo')]//img[contains(@src, 'profile_images')]"
+                " | //div[@data-testid='primaryColumn']//div[starts-with(@data-testid, 'UserAvatar-Container-')]//img[contains(@src, 'profile_images')]",
+            )
+            resolved_url = self._resolved_profile_url(
+                driver, safe_url, ("x.com", "www.x.com", "twitter.com", "www.twitter.com")
             )
             if not img_elements:
                 return ScrapedProfile(
-                    url=safe_url,
+                    url=resolved_url,
                     platform="twitter",
                     handle=handle,
                     display_name=display_name,
@@ -164,7 +169,7 @@ class TwitterScraper(BasePlatformScraper):
                 allowed_domains=_X_IMAGE_DOMAINS,
             )
             return ScrapedProfile(
-                url=safe_url,
+                url=resolved_url,
                 platform="twitter",
                 handle=handle,
                 display_name=display_name,

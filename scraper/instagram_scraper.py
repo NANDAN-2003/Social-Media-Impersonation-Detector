@@ -128,7 +128,10 @@ class InstagramScraper(BasePlatformScraper):
 
             img_el = wait.until(
                 EC.presence_of_element_located(
-                    (By.XPATH, "//img[contains(@alt, 'profile picture') or contains(@alt, 'Profile photo')]")
+                    (
+                        By.XPATH,
+                        "//header//img[contains(@alt, 'profile picture') or contains(@alt, 'Profile photo')]",
+                    )
                 )
             )
             img_url = img_el.get_attribute("src") or ""
@@ -144,9 +147,12 @@ class InstagramScraper(BasePlatformScraper):
             except Exception:
                 pass
 
+            resolved_url = self._resolved_profile_url(
+                driver, safe_url, ("instagram.com", "www.instagram.com")
+            )
             if not img_url:
                 return ScrapedProfile(
-                    url=safe_url,
+                    url=resolved_url,
                     platform="instagram",
                     handle=handle,
                     display_name=display_name,
@@ -163,7 +169,7 @@ class InstagramScraper(BasePlatformScraper):
                 allowed_domains=_IG_IMAGE_DOMAINS,
             )
             return ScrapedProfile(
-                url=safe_url,
+                url=resolved_url,
                 platform="instagram",
                 handle=handle,
                 display_name=display_name,

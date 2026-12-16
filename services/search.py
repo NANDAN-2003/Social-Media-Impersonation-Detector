@@ -82,6 +82,13 @@ _TWITTER_RESERVED = {
     "compose",
     "privacy",
     "tos",
+    "mob_idsync_click",
+    "oauth",
+    "account",
+    "ads",
+    "analytics",
+    "help",
+    "about",
 }
 
 _LINKEDIN_RESERVED_PREFIXES = {"jobs", "posts", "pulse", "learning", "feed", "share", "legal"}
@@ -125,20 +132,11 @@ def normalize_instagram_profile(url: str) -> Optional[Tuple[str, str]]:
     if not host_matches_domain(parsed.hostname or "", _INSTAGRAM_HOSTS):
         return None
     parts = _clean_path_parts(parsed.path)
-    if not parts:
+    if len(parts) != 1:
         return None
     handle = parts[0]
     if handle.lower() in _INSTAGRAM_RESERVED:
         return None
-    if len(parts) > 1:
-        if len(parts) != 2 or parts[1].lower() not in {
-            "reels",
-            "tagged",
-            "channel",
-            "followers",
-            "following",
-        }:
-            return None
     if not re.match(r"^[a-zA-Z0-9._]{1,40}$", handle):
         return None
     return f"https://www.instagram.com/{handle}/", handle
@@ -168,26 +166,14 @@ def normalize_facebook_profile(url: str) -> Optional[Tuple[str, str]]:
         suffix = "/".join(parts[1:3])
         return f"https://www.facebook.com/people/{suffix}", handle
 
-    if first == "p" and len(parts) >= 2:
+    if first == "p" and len(parts) == 2:
         slug = parts[1]
         if re.match(r"^[a-zA-Z0-9._-]{2,120}$", slug):
             return f"https://www.facebook.com/p/{slug}/", slug
         return None
 
-    if first in _FACEBOOK_RESERVED:
+    if first in _FACEBOOK_RESERVED or len(parts) > 1:
         return None
-
-    if len(parts) > 1:
-        if parts[1].lower() not in {
-            "posts",
-            "photos",
-            "albums",
-            "videos",
-            "about",
-            "reels",
-            "mentions",
-        }:
-            return None
 
     handle = parts[0]
     if not re.match(r"^[a-zA-Z0-9._-]{2,80}$", handle):
@@ -203,20 +189,11 @@ def normalize_twitter_profile(url: str) -> Optional[Tuple[str, str]]:
     if not host_matches_domain(parsed.hostname or "", _TWITTER_HOSTS):
         return None
     parts = _clean_path_parts(parsed.path)
-    if not parts:
+    if len(parts) != 1:
         return None
     handle = parts[0].lstrip("@")
     if handle.lower() in _TWITTER_RESERVED:
         return None
-    if len(parts) > 1:
-        if parts[1].lower() not in {
-            "status",
-            "with_replies",
-            "media",
-            "likes",
-            "highlights",
-        }:
-            return None
     if not re.match(r"^[a-zA-Z0-9_]{1,20}$", handle):
         return None
     return f"https://x.com/{handle}", handle
@@ -236,6 +213,8 @@ def normalize_linkedin_profile(url: str) -> Optional[Tuple[str, str]]:
     if section in _LINKEDIN_RESERVED_PREFIXES:
         return None
     if section not in {"in", "pub", "company"}:
+        return None
+    if section == "pub" and slug.lower() == "dir":
         return None
     return f"https://www.linkedin.com/{section}/{slug}", slug
 
@@ -378,7 +357,7 @@ def _fetch_serpapi_platform_results(
     params = {
         "engine": "google",
         "q": query,
-        "num": max(5, min(num, 15)),
+        "num": max(5, min(num, 20)),
         "api_key": api_key,
     }
     try:
@@ -453,10 +432,10 @@ class PlatformSearchService:
 
     _DEFAULT_PLATFORMS = ("instagram", "facebook", "twitter", "linkedin")
     _PLATFORM_SPECS = {
-        "instagram": ("site:instagram.com", False, 4),
-        "facebook": ("site:facebook.com", False, 4),
-        "twitter": ("site:x.com OR site:twitter.com", False, 4),
-        "linkedin": ("site:linkedin.com", True, 2),
+        "instagram": ("site:instagram.com", False, 8),
+        "facebook": ("site:facebook.com", False, 8),
+        "twitter": ("site:x.com OR site:twitter.com", False, 8),
+        "linkedin": ("site:linkedin.com", True, 4),
     }
     _PLATFORM_KEYWORDS = {
         "instagram": "instagram",
@@ -507,10 +486,11 @@ class PlatformSearchService:
             if clean_name:
                 quoted = f'"{clean_name}"' if " " in clean_name else clean_name
                 queries.append(f"{quoted} {kw}")
-                if " " in clean_name:
-                    queries.append(f"{clean_name} {kw}")
+            # Search explicit username before broad unquoted name so handle lookalikes aren't crowded out
             if clean_user and clean_user.lower() != clean_name.lower():
                 queries.append(f"{clean_user} {kw}")
+            if clean_name and " " in clean_name:
+                queries.append(f"{clean_name} {kw}")
             return list(dict.fromkeys(queries))
 
         def _merge_unique(
@@ -526,7 +506,9 @@ class PlatformSearchService:
                         break
 
         def _run_spec(plat: str) -> List[SearchCandidate]:
-            site_filter, strict_li, cap = self._PLATFORM_SPECS[plat]
+            site_filter, strict_li, spec_cap = self._PLATFORM_SPECS[plat]
+            cap = 2 if (plat == "linkedin" and max_results <= 12) else spec_cap
+            fetch_num = 15 if cap > 4 else 10
             strict_flag = strict_li and not username_only
             q = build_search_query(
                 effective_name,
@@ -540,7 +522,7 @@ class PlatformSearchService:
                 results = _fetch_serpapi_platform_results(
                     query=q,
                     api_key=self.api_key,
-                    num=10,
+                    num=fetch_num,
                     timeout=effective_timeout,
                     http=http,
                     allowed_platform=plat,
@@ -565,7 +547,7 @@ class PlatformSearchService:
                     results = _fetch_serpapi_platform_results(
                         query=fallback_q,
                         api_key=self.api_key,
-                        num=10,
+                        num=fetch_num,
                         timeout=effective_timeout,
                         http=http,
                         allowed_platform=plat,
@@ -579,7 +561,7 @@ class PlatformSearchService:
                         kw_hits = _fetch_serpapi_platform_results(
                             query=kw_q,
                             api_key=self.api_key,
-                            num=10,
+                            num=fetch_num,
                             timeout=effective_timeout,
                             http=http,
                             allowed_platform=plat,
@@ -587,9 +569,6 @@ class PlatformSearchService:
                         )
                         _merge_unique(results, kw_hits, cap)
                         if len(results) >= cap:
-                            break
-                        # If primary name query found at least one hit and a handle query exists, run handle query too
-                        if results and len(results) >= 2 and plat == "linkedin":
                             break
                     except SearchError as exc:
                         if first_error is None:
@@ -763,6 +742,83 @@ class PlatformSearchService:
             warnings=[],
         )
 
+    def find_profile_thumbnails(
+        self,
+        candidates: List[SearchCandidate],
+        name: str = "",
+        username: str = "",
+    ) -> Dict[str, str]:
+        """Look up Google Images thumbnails matching specific candidate profile URLs."""
+        if not self.api_key or not candidates:
+            return {}
+
+        target_by_canon: Dict[str, str] = {}
+        platforms_needed: List[str] = []
+        for c in candidates:
+            if c.platform in self._PLATFORM_KEYWORDS:
+                target_by_canon[c.url.lower()] = c.url
+                if c.platform not in platforms_needed:
+                    platforms_needed.append(c.platform)
+
+        if not platforms_needed:
+            return {}
+
+        clean_name = (name or "").strip()
+        clean_user = (username or "").strip().lstrip("@")
+        http = self.session or requests
+        eff_timeout = self.timeout if self.session is not None else max(self.timeout, 15)
+
+        def _query_platform(plat: str) -> Dict[str, str]:
+            kw = self._PLATFORM_KEYWORDS[plat]
+            subject = clean_name or clean_user
+            if not subject:
+                first_cand = next((c for c in candidates if c.platform == plat), None)
+                subject = (first_cand.handle if first_cand else "") or ""
+            if not subject:
+                return {}
+            q = f'"{subject}" {kw}' if " " in subject else f"{subject} {kw}"
+            try:
+                resp = http.get(
+                    "https://serpapi.com/search.json",
+                    params={"engine": "google_images", "q": q, "api_key": self.api_key},
+                    timeout=eff_timeout,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+            except Exception as exc:
+                logger.debug("Google Images thumbnail lookup failed for %s: %s", plat, exc)
+                return {}
+
+            found: Dict[str, str] = {}
+            for item in data.get("images_results", []):
+                thumb = (item.get("thumbnail") or "").strip()
+                if not thumb:
+                    continue
+                orig_img = (item.get("original") or "").lower()
+                if plat == "linkedin" and orig_img and (
+                    "profile-displayphoto" not in orig_img
+                    and "profile-framedphoto" not in orig_img
+                ):
+                    continue
+                classified = classify_social_url(item.get("link") or "")
+                if not classified:
+                    continue
+                _, canonical_url, _ = classified
+                orig_url = target_by_canon.get(canonical_url.lower())
+                if orig_url and orig_url not in found:
+                    found[orig_url] = thumb
+            return found
+
+        matched: Dict[str, str] = {}
+        if self.session is not None or len(platforms_needed) == 1:
+            for plat in platforms_needed:
+                matched.update(_query_platform(plat))
+        else:
+            with ThreadPoolExecutor(max_workers=len(platforms_needed)) as pool:
+                for res in pool.map(_query_platform, platforms_needed):
+                    matched.update(res)
+        return matched
+
 
 def search_social_links(
     query: str,
@@ -789,3 +845,75 @@ def search_social_links(
                 seen.add(canonical.lower())
                 links.append(canonical)
     return links
+
+
+def generate_probe_candidates(
+    username: str = "",
+    name: str = "",
+    platforms: Optional[Iterable[str]] = None,
+) -> List[SearchCandidate]:
+    """Build direct public profile probe candidates for handles that may not be Google-indexed."""
+    clean_user = (username or "").strip().lstrip("@").lower()
+    raw_handles: List[str] = []
+    if clean_user:
+        raw_handles.extend(
+            [
+                clean_user,
+                f"{clean_user}_official",
+                f"{clean_user}.official",
+                f"real_{clean_user}",
+                f"{clean_user}_",
+                f"iam{clean_user}",
+            ]
+        )
+    if name.strip():
+        tokens = [re.sub(r"[^a-z0-9]", "", t.lower()) for t in name.split()]
+        tokens = [t for t in tokens if t]
+        if len(tokens) >= 2:
+            joined = "".join(tokens)
+            raw_handles.extend([joined, f"{tokens[0]}.{tokens[-1]}"])
+        elif tokens and len(tokens[0]) >= 4:
+            raw_handles.append(tokens[0])
+
+    handles = list(dict.fromkeys(h for h in raw_handles if h))
+    if not handles:
+        return []
+
+    selected = [
+        p.strip().lower()
+        for p in (platforms or ("instagram", "facebook", "twitter"))
+        if p and p.strip().lower() in {"instagram", "facebook", "twitter"}
+    ]
+    if not selected:
+        return []
+
+    url_templates = {
+        "instagram": lambda h: f"https://www.instagram.com/{h}/",
+        "facebook": lambda h: f"https://www.facebook.com/{h}/",
+        "twitter": lambda h: f"https://x.com/{h.replace('.', '_')}",
+    }
+
+    probes: List[SearchCandidate] = []
+    seen = set()
+    for handle in handles:
+        for plat in selected:
+            raw_url = url_templates[plat](handle)
+            classified = classify_social_url(raw_url)
+            if not classified:
+                continue
+            p_name, canonical_url, norm_handle = classified
+            key = canonical_url.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            probes.append(
+                SearchCandidate(
+                    url=canonical_url,
+                    platform=p_name,
+                    handle=norm_handle,
+                    title="",
+                    snippet="",
+                    source="direct_probe",
+                )
+            )
+    return probes

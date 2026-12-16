@@ -186,16 +186,17 @@ document.addEventListener("DOMContentLoaded", () => {
   const handleRefFile = (file) => {
     if (!file) return;
     const validTypes = ["image/png", "image/jpeg", "image/webp"];
-    const maxBytes = 5 * 1024 * 1024;
+    const maxMbMeta = document.querySelector('meta[name="max-upload-mb"]');
+    const maxMb = maxMbMeta ? parseInt(maxMbMeta.getAttribute("content") || "5", 10) || 5 : 5;
+    const maxBytes = maxMb * 1024 * 1024;
     if (!validTypes.includes(file.type)) {
-      showUploadError("Unsupported file type. Please choose a PNG, JPG, or WEBP image.");
       clearRefFile();
       showUploadError("Unsupported file type. Please choose a PNG, JPG, or WEBP image.");
       return;
     }
     if (file.size > maxBytes) {
       clearRefFile();
-      showUploadError("File exceeds the 5 MB upload limit.");
+      showUploadError(`File exceeds the ${maxMb} MB upload limit.`);
       return;
     }
     showUploadError("");
@@ -562,6 +563,39 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
 
+    const renderModalBody = (c) => {
+      modalTitle.textContent = c.display_name || c.handle || "Candidate Profile";
+      modalSub.textContent = `${c.platform} · ${c.handle ? "@" + c.handle : "Direct Upload"} · Method: ${c.detection_method}`;
+      if (modalNotes) modalNotes.value = c.analyst_notes || "";
+
+      const reasonsHtml = (c.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
+      const cautionsHtml = (c.cautions || []).map((x) => `<li>${escapeHtml(x)}</li>`).join("");
+      const urlHtml = c.url
+        ? `<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.url)}</a>`
+        : "Direct Uploaded Image Comparison";
+
+      modalBody.innerHTML = `
+        <div style="display:flex; gap:14px; align-items:center; margin-bottom:14px;">
+          ${c.scraped_image_b64 ? `<img src="data:image/jpeg;base64,${c.scraped_image_b64}" class="cand-avatar" alt="Avatar">` : ""}
+          <div>
+            <span class="badge badge-violet">${escapeHtml(c.candidate_label)}</span>
+            <span class="badge badge-neutral">Data: ${escapeHtml(c.scrape_status)}</span>
+            <div style="margin-top:6px; font-size:0.86rem; word-break:break-all;">${urlHtml}</div>
+          </div>
+        </div>
+        ${c.search_snippet ? `<p style="font-size:0.86rem; color:var(--text-secondary);"><strong>Bio / Snippet:</strong> ${escapeHtml(c.search_snippet)}</p>` : ""}
+        <div class="meter-row" style="margin-bottom:12px;">
+          <div class="meter-box"><div class="meter-label"><span>Name Match</span><strong>${c.display_name_score ?? "N/A"}%</strong></div></div>
+          <div class="meter-box"><div class="meter-label"><span>Username Match</span><strong>${c.username_score ?? "N/A"}%</strong></div></div>
+          <div class="meter-box"><div class="meter-label"><span>Image Match</span><strong>${c.image_match_score ?? "N/A"}%</strong></div></div>
+          <div class="meter-box"><div class="meter-label"><span>Facial Similarity</span><strong>${c.facial_similarity_score ?? "N/A"}%</strong></div></div>
+        </div>
+        <div style="font-size:0.86rem;"><strong>Evidence Explanation:</strong><ul>${reasonsHtml}</ul></div>
+        <div style="font-size:0.82rem; color:var(--text-muted);"><strong>Limitations &amp; Notes:</strong><ul>${cautionsHtml}</ul></div>
+        ${c.reporting_url ? `<div class="alert alert-info" style="margin-bottom:0;"><a href="${escapeHtml(c.reporting_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.reporting_label)}</a> — ${escapeHtml(c.reporting_instructions)}</div>` : ""}
+      `;
+    };
+
     document.querySelectorAll("[data-open-detail]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const card = btn.closest(".candidate-card");
@@ -570,37 +604,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const c = JSON.parse(payloadEl.textContent);
         activeCard = card;
         activeCandId = c.candidate_id;
-
-        modalTitle.textContent = c.display_name || c.handle || "Candidate Profile";
-        modalSub.textContent = `${c.platform} · ${c.handle ? "@" + c.handle : "Direct Upload"} · Method: ${c.detection_method}`;
-        if (modalNotes) modalNotes.value = c.analyst_notes || "";
-
-        const reasonsHtml = (c.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
-        const cautionsHtml = (c.cautions || []).map((x) => `<li>${escapeHtml(x)}</li>`).join("");
-        const urlHtml = c.url
-          ? `<a href="${escapeHtml(c.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.url)}</a>`
-          : "Direct Uploaded Image Comparison";
-
-        modalBody.innerHTML = `
-          <div style="display:flex; gap:14px; align-items:center; margin-bottom:14px;">
-            ${c.scraped_image_b64 ? `<img src="data:image/jpeg;base64,${c.scraped_image_b64}" class="cand-avatar" alt="Avatar">` : ""}
-            <div>
-              <span class="badge badge-violet">${escapeHtml(c.candidate_label)}</span>
-              <span class="badge badge-neutral">Data: ${escapeHtml(c.scrape_status)}</span>
-              <div style="margin-top:6px; font-size:0.86rem; word-break:break-all;">${urlHtml}</div>
-            </div>
-          </div>
-          ${c.search_snippet ? `<p style="font-size:0.86rem; color:var(--text-secondary);"><strong>Bio / Snippet:</strong> ${escapeHtml(c.search_snippet)}</p>` : ""}
-          <div class="meter-row" style="margin-bottom:12px;">
-            <div class="meter-box"><div class="meter-label"><span>Name Match</span><strong>${c.display_name_score ?? "N/A"}%</strong></div></div>
-            <div class="meter-box"><div class="meter-label"><span>Username Match</span><strong>${c.username_score ?? "N/A"}%</strong></div></div>
-            <div class="meter-box"><div class="meter-label"><span>Image Match</span><strong>${c.image_match_score ?? "N/A"}%</strong></div></div>
-            <div class="meter-box"><div class="meter-label"><span>Facial Similarity</span><strong>${c.facial_similarity_score ?? "N/A"}%</strong></div></div>
-          </div>
-          <div style="font-size:0.86rem;"><strong>Evidence Explanation:</strong><ul>${reasonsHtml}</ul></div>
-          <div style="font-size:0.82rem; color:var(--text-muted);"><strong>Limitations &amp; Notes:</strong><ul>${cautionsHtml}</ul></div>
-          ${c.reporting_url ? `<div class="alert alert-info" style="margin-bottom:0;"><a href="${escapeHtml(c.reporting_url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(c.reporting_label)}</a> — ${escapeHtml(c.reporting_instructions)}</div>` : ""}
-        `;
+        renderModalBody(c);
         modal.hidden = false;
         modalClose.focus();
       });

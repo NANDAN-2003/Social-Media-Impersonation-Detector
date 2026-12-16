@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import logging
+import threading
+import time
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import List, Optional
 
@@ -11,16 +14,19 @@ from flask import (
     Flask,
     Response,
     abort,
+    g,
     jsonify,
     redirect,
     render_template,
     request,
+    session,
     url_for,
 )
 from flask_wtf.csrf import CSRFProtect
 
 from config import AppConfig
 from image_compare import compare_faces, is_face_recognition_available
+from services.auth import AuthError, AuthStore, User
 from services.jobs import ScanJobManager, ScanRequest
 from services.reporting import build_html_report, build_json_report
 from services.results_manager import VALID_REVIEW_STATUSES
@@ -142,23 +148,102 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
     flask_app.config["SECRET_KEY"] = cfg.secret_key
     flask_app.config["MAX_CONTENT_LENGTH"] = cfg.max_content_length
     flask_app.config["WTF_CSRF_ENABLED"] = cfg.wtf_csrf_enabled
+    flask_app.config["SESSION_COOKIE_HTTPONLY"] = True
+    flask_app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     flask_app.config["APP_CONFIG"] = cfg
 
     CSRFProtect(flask_app)
     job_manager = ScanJobManager(cfg)
+    auth_store = AuthStore(cfg.base_dir / "instance" / "sentinel.db")
     settings_store = SettingsStore(cfg.base_dir / "instance" / "settings.json")
     flask_app.config["JOB_MANAGER"] = job_manager
+    flask_app.config["AUTH_STORE"] = auth_store
     flask_app.config["SETTINGS_STORE"] = settings_store
+    rate_lock = threading.Lock()
+    rate_buckets: dict[str, deque[float]] = defaultdict(deque)
+
+    def _safe_next_url(raw_next: str | None) -> str:
+        val = (raw_next or "").strip()
+        if val.startswith("/") and not val.startswith("//"):
+            return val
+        return url_for("index")
+
+    def _current_user() -> Optional[User]:
+        if hasattr(g, "_current_user"):
+            return g._current_user
+        uid = session.get("user_id")
+        user = auth_store.get_user(uid) if uid else None
+        g._current_user = user
+        return user
+
+    def _owner_scope() -> Optional[str]:
+        if not cfg.require_auth:
+            return None
+        user = _current_user()
+        return user.user_id if user else "__unauthenticated__"
+
+    def _active_settings_store() -> SettingsStore:
+        if not cfg.require_auth:
+            return settings_store
+        user = _current_user()
+        if not user:
+            return settings_store
+        return SettingsStore(cfg.base_dir / "instance" / f"settings_{user.user_id}.json")
+
+    @flask_app.before_request
+    def enforce_authentication():
+        if not cfg.require_auth:
+            return None
+        if request.endpoint in {"login", "register", "health", "static", None}:
+            return None
+        if _current_user() is None:
+            session.pop("user_id", None)
+            if request.path.startswith("/api/") or request.path.startswith("/export/"):
+                return jsonify({"error": "Authentication required."}), 401
+            return redirect(url_for("login", next=request.path))
+        return None
+
+    def _allow_rate_limited(bucket_name: str, limit: int, window_seconds: float = 60.0) -> bool:
+        if limit <= 0:
+            return True
+        client_ip = (request.remote_addr or "local").strip()
+        bucket_key = f"{bucket_name}:{client_ip}"
+        now = time.monotonic()
+        with rate_lock:
+            dq = rate_buckets[bucket_key]
+            while dq and now - dq[0] > window_seconds:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            dq.append(now)
+            return True
 
     @flask_app.context_processor
     def inject_shell_context():
-        user_settings = settings_store.load()
-        latest = job_manager.get_latest_job()
+        user = _current_user()
+        owner_id = _owner_scope()
+        store = _active_settings_store()
+        user_settings = store.load()
+        if cfg.require_auth and user is None:
+            nav_metrics = {
+                "total_investigations": 0,
+                "profiles_analyzed": 0,
+                "potential_candidates": 0,
+                "confirmed_cases": 0,
+                "active_scans": 0,
+            }
+            latest = None
+        else:
+            nav_metrics = job_manager.get_dashboard_metrics(owner_id=owner_id)
+            latest = job_manager.get_latest_job(owner_id=owner_id)
         return {
             "app_settings": user_settings,
             "capabilities": _capabilities(cfg),
-            "nav_metrics": job_manager.get_dashboard_metrics(),
+            "nav_metrics": nav_metrics,
             "latest_job_id": latest["job_id"] if latest else None,
+            "max_upload_mb": max(1, cfg.max_content_length // (1024 * 1024)),
+            "current_user": user,
+            "require_auth": cfg.require_auth,
         }
 
     def _render_investigate(
@@ -166,7 +251,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
         status_code: int = 200,
         selected_mode: Optional[str] = None,
     ):
-        user_settings = settings_store.load()
+        user_settings = _active_settings_store().load()
         mode = selected_mode or user_settings.default_mode
         if mode not in _VALID_MODES:
             mode = "combined"
@@ -181,8 +266,14 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
         )
 
     def _handle_scan_submission():
-        user_settings = settings_store.load()
+        user_settings = _active_settings_store().load()
         det_cfg = _parse_detection_config(request.form, request.files, user_settings)
+        if not _allow_rate_limited("scan", cfg.scan_rate_limit_per_minute):
+            return _render_investigate(
+                error="Too many scans submitted in a short time. Please wait a minute and try again.",
+                status_code=429,
+                selected_mode=det_cfg.mode,
+            )
         name = (request.form.get("name") or "").strip()
         username = (request.form.get("username") or "").strip()
         bio = (request.form.get("bio") or "").strip()
@@ -208,6 +299,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
                 cfg.upload_folder,
                 cfg.allowed_extensions,
                 cfg.max_content_length,
+                max_pixels=cfg.max_image_pixels,
             )
 
             candidate_images: List[tuple[Path, str]] = []
@@ -219,6 +311,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
                             cfg.upload_folder,
                             cfg.allowed_extensions,
                             cfg.max_content_length,
+                            max_pixels=cfg.max_image_pixels,
                         )
                         if saved_cand:
                             candidate_images.append((saved_cand, Path(file_obj.filename).name))
@@ -257,6 +350,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             )
 
         preview_b64, preview_mime = _encode_image_for_preview(ref_path)
+        owner_id = _owner_scope() or ""
         scan_req = ScanRequest(
             name=name,
             username=username,
@@ -268,6 +362,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             uploaded_image_mime=preview_mime,
             candidate_image_paths=candidate_images,
             detection_config=det_cfg,
+            owner_id=owner_id,
         )
 
         if request.form.get("mode") == "sync":
@@ -294,12 +389,90 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             }
         )
 
+    @flask_app.route("/login", methods=["GET", "POST"])
+    def login():
+        next_url = _safe_next_url(request.values.get("next"))
+        if _current_user() is not None:
+            return redirect(next_url)
+        error = None
+        submitted_username = ""
+        status_code = 200
+        if request.method == "POST":
+            submitted_username = (request.form.get("username") or "").strip()
+            password = request.form.get("password") or ""
+            if not _allow_rate_limited("auth", cfg.auth_rate_limit_per_minute):
+                error = "Too many authentication attempts. Please wait a minute and try again."
+                status_code = 429
+            else:
+                user = auth_store.authenticate(submitted_username, password)
+                if user is None:
+                    error = "Invalid username or password."
+                    status_code = 401
+                else:
+                    session.clear()
+                    session["user_id"] = user.user_id
+                    return redirect(next_url)
+        return (
+            render_template(
+                "auth.html",
+                mode="login",
+                error=error,
+                next_url=next_url,
+                submitted_username=submitted_username,
+            ),
+            status_code,
+        )
+
+    @flask_app.route("/register", methods=["GET", "POST"])
+    def register():
+        next_url = _safe_next_url(request.values.get("next"))
+        if _current_user() is not None:
+            return redirect(next_url)
+        error = None
+        submitted_username = ""
+        status_code = 200
+        if request.method == "POST":
+            submitted_username = (request.form.get("username") or "").strip()
+            password = request.form.get("password") or ""
+            confirm = request.form.get("confirm_password") or ""
+            if not _allow_rate_limited("auth", cfg.auth_rate_limit_per_minute):
+                error = "Too many authentication attempts. Please wait a minute and try again."
+                status_code = 429
+            elif password != confirm:
+                error = "Passwords do not match."
+                status_code = 400
+            else:
+                try:
+                    user = auth_store.register(submitted_username, password)
+                    session.clear()
+                    session["user_id"] = user.user_id
+                    return redirect(next_url)
+                except AuthError as exc:
+                    error = str(exc)
+                    status_code = 400
+        return (
+            render_template(
+                "auth.html",
+                mode="register",
+                error=error,
+                next_url=next_url,
+                submitted_username=submitted_username,
+            ),
+            status_code,
+        )
+
+    @flask_app.route("/logout", methods=["POST"])
+    def logout():
+        session.clear()
+        return redirect(url_for("login"))
+
     @flask_app.route("/", methods=["GET", "POST"])
     def index():
         if request.method == "POST":
             return _handle_scan_submission()
-        jobs = job_manager.list_jobs()
-        metrics = job_manager.get_dashboard_metrics()
+        owner_id = _owner_scope()
+        jobs = job_manager.list_jobs(owner_id=owner_id)
+        metrics = job_manager.get_dashboard_metrics(owner_id=owner_id)
         return render_template(
             "dashboard.html",
             active_nav="dashboard",
@@ -316,13 +489,18 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
     @flask_app.route("/history", methods=["GET"])
     def history():
-        jobs = job_manager.list_jobs()
+        jobs = job_manager.list_jobs(owner_id=_owner_scope())
         return render_template("history.html", active_nav="history", jobs=jobs)
 
     @flask_app.route("/results", methods=["GET"])
     def latest_results():
+        owner_id = _owner_scope()
         job_id = (request.args.get("job_id") or "").strip()
-        job_data = job_manager.get_job(job_id) if job_id else job_manager.get_latest_job()
+        job_data = (
+            job_manager.get_job(job_id, owner_id=owner_id)
+            if job_id
+            else job_manager.get_latest_job(owner_id=owner_id)
+        )
         if not job_data:
             return render_template("results.html", active_nav="results", no_jobs=True)
         if job_data["status"] in {"queued", "searching", "analyzing"}:
@@ -331,20 +509,25 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
     @flask_app.route("/reports", methods=["GET"])
     def reports():
-        jobs = [j for j in job_manager.list_jobs() if j.get("status") == "completed"]
+        jobs = [
+            j
+            for j in job_manager.list_jobs(owner_id=_owner_scope())
+            if j.get("status") == "completed"
+        ]
         return render_template("reports.html", active_nav="reports", jobs=jobs)
 
     @flask_app.route("/settings", methods=["GET", "POST"])
     def settings():
         saved = False
+        store = _active_settings_store()
         if request.method == "POST":
-            current = settings_store.load().to_dict()
+            current = store.load().to_dict()
             platforms = [
                 p.lower()
                 for p in request.form.getlist("default_platforms")
                 if p.lower() in _VALID_PLATFORMS
             ]
-            updated = settings_store.save(
+            updated = store.save(
                 {
                     "theme": request.form.get("theme", current["theme"]),
                     "default_mode": request.form.get("default_mode", current["default_mode"]),
@@ -373,7 +556,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             )
             saved = True
         else:
-            updated = settings_store.load()
+            updated = store.load()
         return render_template(
             "settings.html",
             active_nav="settings",
@@ -388,7 +571,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
     @flask_app.route("/scan/<job_id>", methods=["GET"])
     def scan_view(job_id: str):
-        job_data = job_manager.get_job(job_id)
+        job_data = job_manager.get_job(job_id, owner_id=_owner_scope())
         if not job_data:
             abort(404)
         if job_data["status"] in {"completed", "failed"}:
@@ -397,7 +580,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
     @flask_app.route("/api/scan/<job_id>", methods=["GET"])
     def scan_status_api(job_id: str):
-        job_data = job_manager.get_job(job_id)
+        job_data = job_manager.get_job(job_id, owner_id=_owner_scope())
         if not job_data:
             return jsonify({"error": "Job not found"}), 404
         return jsonify(
@@ -431,6 +614,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
             candidate_id,
             review_status=review_status,
             analyst_notes=analyst_notes,
+            owner_id=_owner_scope(),
         )
         if not updated:
             return jsonify({"error": "Scan job or candidate not found"}), 404
@@ -438,7 +622,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
     @flask_app.route("/api/scan/<job_id>/delete", methods=["POST"])
     def delete_scan_job(job_id: str):
-        deleted = job_manager.delete_job(job_id)
+        deleted = job_manager.delete_job(job_id, owner_id=_owner_scope())
         if not deleted:
             return jsonify({"error": "Investigation not found"}), 404
         return jsonify({"deleted": True, "job_id": job_id})
@@ -449,14 +633,15 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
         theme = str(payload.get("theme", "dark")).lower()
         if theme not in {"dark", "light"}:
             return jsonify({"error": "Invalid theme"}), 400
-        current = settings_store.load().to_dict()
+        store = _active_settings_store()
+        current = store.load().to_dict()
         current["theme"] = theme
-        updated = settings_store.save(current)
+        updated = store.save(current)
         return jsonify({"theme": updated.theme})
 
     @flask_app.route("/export/<job_id>.json", methods=["GET"])
     def export_json(job_id: str):
-        job_data = job_manager.get_job(job_id)
+        job_data = job_manager.get_job(job_id, owner_id=_owner_scope())
         if not job_data:
             abort(404)
         payload = build_json_report(job_data)
@@ -470,7 +655,7 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
 
     @flask_app.route("/export/<job_id>.html", methods=["GET"])
     def export_html(job_id: str):
-        job_data = job_manager.get_job(job_id)
+        job_data = job_manager.get_job(job_id, owner_id=_owner_scope())
         if not job_data:
             abort(404)
         payload = build_html_report(job_data)

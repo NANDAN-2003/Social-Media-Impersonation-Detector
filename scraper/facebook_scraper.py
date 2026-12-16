@@ -86,9 +86,10 @@ class FacebookScraper(BasePlatformScraper):
             return self._session_error
 
     def _extract_profile_image_url(self, driver) -> str:
-        """Locate avatar image across Facebook SVG <image> and <img> variants without overwriting URL."""
+        """Locate avatar image strictly inside Facebook's main profile header."""
         svg_elements = driver.find_elements(
-            By.XPATH, "//*[local-name()='image' and contains(@*[local-name()='href'], 'scontent')]"
+            By.XPATH,
+            "//div[@role='main']//*[local-name()='image' and contains(@*[local-name()='href'], 'scontent')]",
         )
         for el in svg_elements:
             href = el.get_attribute("xlink:href") or el.get_attribute("href")
@@ -96,7 +97,8 @@ class FacebookScraper(BasePlatformScraper):
                 return href
 
         img_elements = driver.find_elements(
-            By.XPATH, "//img[contains(@src, 'scontent') and (@alt or @data-imgperflogname)]"
+            By.XPATH,
+            "//div[@role='main']//img[contains(@src, 'scontent') and (@alt or @data-imgperflogname)]",
         )
         for el in img_elements:
             src = el.get_attribute("src")
@@ -146,6 +148,9 @@ class FacebookScraper(BasePlatformScraper):
                     error_message="Facebook redirected profile request to login wall.",
                 )
 
+            resolved_url = self._resolved_profile_url(
+                driver, safe_url, ("facebook.com", "www.facebook.com", "m.facebook.com")
+            )
             display_name = ""
             try:
                 h1s = driver.find_elements(By.TAG_NAME, "h1")
@@ -157,7 +162,7 @@ class FacebookScraper(BasePlatformScraper):
             img_url = self._extract_profile_image_url(driver)
             if not img_url:
                 return ScrapedProfile(
-                    url=safe_url,
+                    url=resolved_url,
                     platform="facebook",
                     handle=handle,
                     display_name=display_name,
@@ -173,7 +178,7 @@ class FacebookScraper(BasePlatformScraper):
                 allowed_domains=_FB_IMAGE_DOMAINS,
             )
             return ScrapedProfile(
-                url=safe_url,
+                url=resolved_url,
                 platform="facebook",
                 handle=handle,
                 display_name=display_name,

@@ -57,15 +57,18 @@ class AppConfig:
     """Central configuration for the Social Media Impersonation Detector."""
 
     base_dir: Path = BASE_DIR
-    upload_folder: Path = BASE_DIR / "static" / "uploads"
-    scraped_folder: Path = BASE_DIR / "static" / "scraped"
+    upload_folder: Path = BASE_DIR / "instance" / "uploads"
+    scraped_folder: Path = BASE_DIR / "instance" / "scraped"
 
     secret_key: str = field(
-        default_factory=lambda: os.getenv("FLASK_SECRET_KEY") or secrets.token_hex(32)
+        default_factory=lambda: _env_str("FLASK_SECRET_KEY") or secrets.token_hex(32)
     )
     debug: bool = field(default_factory=lambda: _parse_bool(os.getenv("FLASK_DEBUG"), False))
     wtf_csrf_enabled: bool = field(
         default_factory=lambda: _parse_bool(os.getenv("WTF_CSRF_ENABLED"), True)
+    )
+    require_auth: bool = field(
+        default_factory=lambda: _parse_bool(os.getenv("REQUIRE_AUTH"), True)
     )
 
     max_content_length: int = field(
@@ -111,6 +114,9 @@ class AppConfig:
     enable_selenium_scraping: bool = field(
         default_factory=lambda: _parse_bool(os.getenv("ENABLE_SELENIUM_SCRAPING"), True)
     )
+    enable_public_metadata_fetch: bool = field(
+        default_factory=lambda: _parse_bool(os.getenv("ENABLE_PUBLIC_METADATA_FETCH"), True)
+    )
     request_timeout: int = field(
         default_factory=lambda: _parse_int(os.getenv("REQUEST_TIMEOUT"), 12)
     )
@@ -118,7 +124,19 @@ class AppConfig:
         default_factory=lambda: _parse_int(os.getenv("SELENIUM_TIMEOUT"), 15)
     )
     scan_max_results: int = field(
-        default_factory=lambda: _parse_int(os.getenv("SCAN_MAX_RESULTS"), 12)
+        default_factory=lambda: _parse_int(os.getenv("SCAN_MAX_RESULTS"), 24)
+    )
+    scan_workers: int = field(
+        default_factory=lambda: _parse_int(os.getenv("SCAN_WORKERS"), 4)
+    )
+    scan_rate_limit_per_minute: int = field(
+        default_factory=lambda: _parse_int(os.getenv("SCAN_RATE_LIMIT_PER_MINUTE"), 20, minimum=0)
+    )
+    auth_rate_limit_per_minute: int = field(
+        default_factory=lambda: _parse_int(os.getenv("AUTH_RATE_LIMIT_PER_MINUTE"), 10, minimum=0)
+    )
+    max_image_pixels: int = field(
+        default_factory=lambda: _parse_int(os.getenv("MAX_IMAGE_PIXELS"), 25_000_000, minimum=100_000)
     )
     face_match_tolerance: float = field(
         default_factory=lambda: _parse_float(os.getenv("FACE_MATCH_TOLERANCE"), 0.6)

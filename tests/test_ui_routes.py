@@ -13,8 +13,10 @@ def _cfg(tmp_path: Path) -> AppConfig:
         scraped_folder=tmp_path / "scraped",
         secret_key="test-secret",
         wtf_csrf_enabled=False,
+        require_auth=False,
         serpapi_key="",
         enable_selenium_scraping=False,
+        enable_public_metadata_fetch=False,
     )
 
 
@@ -112,3 +114,51 @@ def test_history_analyst_notes_reports_and_delete(tmp_path: Path):
     assert del_res.status_code == 200
     assert del_res.get_json()["deleted"] is True
     assert manager.get_job(job_id) is None
+
+
+def test_sqlite_persistence_across_restart_and_rate_limit(tmp_path: Path):
+    from io import BytesIO
+    from PIL import Image
+
+    buf = BytesIO()
+    Image.new("RGB", (64, 64), color=(20, 100, 180)).save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+
+    cfg = _cfg(tmp_path)
+    cfg.scan_rate_limit_per_minute = 2
+    app1 = create_app(cfg)
+    c1 = app1.test_client()
+
+    r1 = c1.post(
+        "/investigate",
+        data={
+            "detection_mode": "combined",
+            "name": "Jane Doe",
+            "username": "janedoe",
+            "image": (BytesIO(img_bytes), "ref.png"),
+            "candidate_image": (BytesIO(img_bytes), "cand.png"),
+            "manual_urls": "https://www.instagram.com/janedoe_official/",
+            "mode": "sync",
+        },
+        content_type="multipart/form-data",
+    )
+    assert r1.status_code == 200
+    job_id = app1.config["JOB_MANAGER"].get_latest_job()["job_id"]
+
+    # Exported HTML report includes embedded visual preview
+    html_rep = c1.get(f"/export/{job_id}.html")
+    assert html_rep.status_code == 200
+    assert b"data:image/" in html_rep.data
+
+    # Fresh app instance reloads persisted job from SQLite
+    app2 = create_app(cfg)
+    reloaded = app2.config["JOB_MANAGER"].get_job(job_id)
+    assert reloaded is not None
+    assert reloaded["name"] == "Jane Doe"
+    assert reloaded["results"][0]["image_match_score"] == 100.0
+
+    # Rate limit blocks 3rd scan within 60s
+    r2 = c1.post("/investigate", data={"detection_mode": "name_only", "name": "Jane Doe", "mode": "sync"})
+    assert r2.status_code == 200
+    r3 = c1.post("/investigate", data={"detection_mode": "name_only", "name": "Jane Doe", "mode": "sync"})
+    assert r3.status_code == 429

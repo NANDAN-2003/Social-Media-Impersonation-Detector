@@ -78,6 +78,16 @@ def test_validate_uploaded_image_valid_and_invalid(tmp_path: Path):
             max_bytes=10,
         )
 
+    # Reject image exceeding pixel dimension cap (decompression bomb defense)
+    with pytest.raises(SecurityValidationError, match="pixel limit"):
+        validate_uploaded_image(
+            FileStorage(stream=BytesIO(png_bytes), filename="huge_dims.png"),
+            tmp_path,
+            {"png"},
+            max_bytes=1024 * 1024,
+            max_pixels=1000,
+        )
+
 
 def test_redact_secrets():
     assert "my_secret_key" not in redact_secrets("Error using key=my_secret_key", ["my_secret_key"])

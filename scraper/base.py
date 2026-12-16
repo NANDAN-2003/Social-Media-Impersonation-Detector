@@ -7,9 +7,12 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 from selenium import webdriver
 from selenium.webdriver.chrome.options import Options
+
+from services.security import host_matches_domain
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +96,27 @@ class BasePlatformScraper:
         if self.driver is None:
             self.driver = create_headless_chrome(timeout=self.timeout)
         return self.driver
+
+    @staticmethod
+    def _resolved_profile_url(
+        driver, fallback_url: str, allowed_domains: tuple[str, ...]
+    ) -> str:
+        """Return the browser's redirected profile URL when valid and non-login."""
+        current = (getattr(driver, "current_url", "") or "").strip()
+        if not current:
+            return fallback_url
+        parsed = urlparse(current)
+        if parsed.scheme != "https" or not host_matches_domain(
+            parsed.hostname or "", allowed_domains
+        ):
+            return fallback_url
+        lowered = current.lower()
+        if any(
+            gate in lowered
+            for gate in ("/login", "/accounts/login", "/checkpoint", "/two_step", "/i/flow/")
+        ):
+            return fallback_url
+        return current
 
     def fetch_profile(
         self, profile_url: str, save_path: Path, handle: str = ""

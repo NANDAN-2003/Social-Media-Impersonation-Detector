@@ -10,7 +10,7 @@ from typing import Optional, Tuple
 
 import imagehash
 import numpy as np
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 logger = logging.getLogger(__name__)
 
@@ -162,8 +162,11 @@ class ImageMatcher:
                 full_perceptual = _hash_similarity(rgb1, rgb2)
                 full_structural = _structural_similarity(rgb1, rgb2)
 
-                # Evaluate center-cropped views to tolerate avatar crops, borders, or resizing
+                # Evaluate center-cropped and mirrored views to tolerate crops, borders, resizing, or flips
+                flipped2 = ImageOps.mirror(rgb2)
                 crop_pairs = [
+                    (rgb1, rgb2),
+                    (rgb1, flipped2),
                     (rgb1, _center_crop(rgb2, 0.80)),
                     (_center_crop(rgb1, 0.80), rgb2),
                     (rgb1, _center_crop(rgb2, 0.65)),
@@ -173,8 +176,8 @@ class ImageMatcher:
                     (0.65 * _hash_similarity(a, b)) + (0.35 * _structural_similarity(a, b))
                     for a, b in crop_pairs
                 ]
-                full_blended = (0.65 * full_perceptual) + (0.35 * full_structural)
-                crop_resilient = round(max([full_blended] + crop_scores), 1)
+                full_blended = crop_scores[0]
+                crop_resilient = round(max(crop_scores), 1)
         except (UnidentifiedImageError, OSError) as exc:
             logger.warning("ImageMatcher failed to decode image: %s", exc)
             return ImageMatchDetails(
@@ -286,7 +289,15 @@ class FacialSimilarityMatcher:
             arr1 = face_recognition.load_image_file(str(p1))
             arr2 = face_recognition.load_image_file(str(p2))
             enc1 = face_recognition.face_encodings(arr1)
+            if not enc1:
+                locs1 = face_recognition.face_locations(arr1, number_of_times_to_upsample=2)
+                if locs1:
+                    enc1 = face_recognition.face_encodings(arr1, known_face_locations=locs1)
             enc2 = face_recognition.face_encodings(arr2)
+            if not enc2:
+                locs2 = face_recognition.face_locations(arr2, number_of_times_to_upsample=2)
+                if locs2:
+                    enc2 = face_recognition.face_encodings(arr2, known_face_locations=locs2)
         except Exception as exc:
             logger.warning("Facial encoder error: %s", exc)
             return FacialSimilarityDetails(

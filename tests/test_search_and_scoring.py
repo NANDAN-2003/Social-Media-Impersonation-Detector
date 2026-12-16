@@ -1,5 +1,6 @@
 """Tests for URL filtering, SerpAPI discovery, and multi-signal risk scoring."""
 
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -40,6 +41,7 @@ def test_url_filters_preserve_profiles_and_drop_noise():
         "https://m.facebook.com/janedoe.official",
         "https://www.facebook.com/janedoe.official/",
         "https://www.facebook.com/janedoe.official/albums/12345/",
+        "https://www.facebook.com/someone/posts/12345/",
         "https://www.facebook.com/p/Jane-Doe-61597154874923/",
     ]
     assert filter_facebook_profiles(fb_urls) == [
@@ -47,6 +49,13 @@ def test_url_filters_preserve_profiles_and_drop_noise():
         "https://www.facebook.com/janedoe.official/",
         "https://www.facebook.com/p/Jane-Doe-61597154874923/",
     ]
+
+    from services.search import classify_social_url
+
+    assert classify_social_url("https://x.com/commenter/status/12345") is None
+    assert classify_social_url("https://x.com/mob_idsync_click") is None
+    assert classify_social_url("https://x.com/im_vkohl") == ("twitter", "https://x.com/im_vkohl", "im_vkohl")
+    assert classify_social_url("https://www.linkedin.com/pub/dir/Jane/Doe") is None
 
 
 def test_parse_manual_profile_urls_supports_x_and_linkedin():
@@ -303,9 +312,13 @@ def test_keyword_fallback_recovers_profiles_when_site_operator_returns_empty():
             resp.json.return_value = {
                 "organic_results": [
                     {
-                        "link": "https://x.com/imVkohli/status/123456789",
-                        "title": "Virat Kohli on X",
-                    }
+                        "link": "https://x.com/commenter/status/123456789",
+                        "title": "Someone commenting",
+                    },
+                    {
+                        "link": "https://x.com/imVkohli",
+                        "title": "Virat Kohli (@imVkohli) / X",
+                    },
                 ]
             }
         elif "instagram" in q:
@@ -331,4 +344,153 @@ def test_keyword_fallback_recovers_profiles_when_site_operator_returns_empty():
     urls = [c.url for c in res.candidates]
     assert "https://www.instagram.com/virat.kohli/" in urls
     assert "https://x.com/imVkohli" in urls
+    assert "https://x.com/commenter" not in urls
     assert res.warnings == []
+
+
+def test_find_profile_thumbnails_matches_canonical_linkedin_urls():
+    from services.search import SearchCandidate
+
+    mock_session = MagicMock()
+    mock_resp = MagicMock()
+    mock_resp.json.return_value = {
+        "images_results": [
+            {
+                "link": "https://in.linkedin.com/in/drisanth-m",
+                "original": "https://media.licdn.com/dms/image/v2/ABC/feedshare-shrink_800/feed.jpg",
+                "thumbnail": "https://encrypted-tbn0.gstatic.com/images?q=tbn:FEED_WRONG",
+            },
+            {
+                "link": "https://in.linkedin.com/in/drisanth-m",
+                "original": "https://media.licdn.com/dms/image/v2/XYZ/profile-displayphoto-shrink_200_200/avatar.jpg",
+                "thumbnail": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ABC",
+            },
+            {
+                "link": "https://www.linkedin.com/posts/someone_else",
+                "thumbnail": "https://encrypted-tbn0.gstatic.com/images?q=tbn:NOPE",
+            },
+        ]
+    }
+    mock_session.get.return_value = mock_resp
+
+    svc = PlatformSearchService(api_key="test_key", session=mock_session)
+    cands = [
+        SearchCandidate(
+            url="https://www.linkedin.com/in/drisanth-m",
+            platform="linkedin",
+            handle="drisanth-m",
+        )
+    ]
+    thumbs = svc.find_profile_thumbnails(cands, name="Drisanth M")
+    assert thumbs == {
+        "https://www.linkedin.com/in/drisanth-m": "https://encrypted-tbn0.gstatic.com/images?q=tbn:ABC"
+    }
+
+
+def test_higher_capacity_returns_up_to_24_and_generate_probe_candidates():
+    from services.search import generate_probe_candidates
+
+    mock_session = MagicMock()
+
+    def _fake_get(_url, params=None, timeout=12):
+        q = params["q"]
+        resp = MagicMock()
+        if "instagram" in q:
+            links = [{"link": f"https://www.instagram.com/ig_user_{i}/", "title": f"IG {i}"} for i in range(8)]
+        elif "facebook" in q:
+            links = [{"link": f"https://www.facebook.com/fb.user.{i}/", "title": f"FB {i}"} for i in range(8)]
+        elif "x.com" in q or "twitter" in q:
+            links = [{"link": f"https://x.com/x_user_{i}", "title": f"X {i}"} for i in range(8)]
+        else:
+            links = [{"link": f"https://www.linkedin.com/in/li-user-{i}", "title": f"LI {i}"} for i in range(6)]
+        resp.json.return_value = {"organic_results": links}
+        return resp
+
+    mock_session.get.side_effect = _fake_get
+    cands = search_social_candidates(
+        name="User Name",
+        username="username",
+        api_key="test_key",
+        max_results=24,
+        session=mock_session,
+    )
+    assert len(cands) == 24
+    assert sum(1 for c in cands if c.platform == "instagram") >= 6
+    assert sum(1 for c in cands if c.platform == "linkedin") == 4
+
+    probes = generate_probe_candidates(username="nandan19", platforms=["instagram", "facebook", "twitter"])
+    probe_urls = [p.url for p in probes]
+    assert "https://www.instagram.com/nandan19/" in probe_urls
+    assert "https://www.facebook.com/nandan19_official/" in probe_urls
+    assert "https://x.com/nandan19" in probe_urls
+
+
+def test_deduplicate_scraped_candidates_collapses_redirects_and_aliases(tmp_path: Path):
+    from scraper.base import ScrapedProfile, ScraperStatus
+    from services.jobs import ScanJobManager
+    from services.search import SearchCandidate
+
+    c_main = SearchCandidate(
+        url="https://www.facebook.com/Cristiano/",
+        platform="facebook",
+        handle="Cristiano",
+        source="serpapi",
+    )
+    c_redir = SearchCandidate(
+        url="https://www.facebook.com/cristiano.ronaldo/",
+        platform="facebook",
+        handle="cristiano.ronaldo",
+        source="direct_probe",
+    )
+    c_alias = SearchCandidate(
+        url="https://www.facebook.com/cristianoronaldo/",
+        platform="facebook",
+        handle="cristianoronaldo",
+        source="direct_probe",
+    )
+
+    f1 = tmp_path / "f1.jpg"
+    f2 = tmp_path / "f2.jpg"
+    f3 = tmp_path / "f3.jpg"
+    for f in (f1, f2, f3):
+        f.write_bytes(b"img")
+
+    cdn_url = "https://scontent.xx.fbcdn.net/v/t39.30808-1/462511223_cristiano_avatar.jpg?oh=abc"
+    scraped_map = {
+        c_main.url: ScrapedProfile(
+            url="https://www.facebook.com/Cristiano/",
+            platform="facebook",
+            handle="Cristiano",
+            display_name="Cristiano Ronaldo",
+            image_path=str(f1),
+            image_url=cdn_url,
+            status=ScraperStatus.OK,
+        ),
+        c_redir.url: ScrapedProfile(
+            url="https://www.facebook.com/Cristiano/",
+            platform="facebook",
+            handle="cristiano.ronaldo",
+            display_name="Cristiano Ronaldo",
+            image_path=str(f2),
+            image_url=cdn_url,
+            status=ScraperStatus.OK,
+        ),
+        c_alias.url: ScrapedProfile(
+            url="https://www.facebook.com/cristianoronaldo/",
+            platform="facebook",
+            handle="cristianoronaldo",
+            display_name="Cristiano Ronaldo",
+            image_path=str(f3),
+            image_url="https://scontent.yy.fbcdn.net/v/t39.30808-1/462511223_cristiano_avatar.jpg?oh=xyz",
+            status=ScraperStatus.OK,
+        ),
+    }
+
+    kept, updated_map = ScanJobManager._deduplicate_scraped_candidates(
+        [c_main, c_redir, c_alias], scraped_map
+    )
+    assert [c.url for c in kept] == ["https://www.facebook.com/Cristiano/"]
+    assert list(updated_map.keys()) == ["https://www.facebook.com/Cristiano/"]
+    assert f1.exists()
+    assert not f2.exists()
+    assert not f3.exists()

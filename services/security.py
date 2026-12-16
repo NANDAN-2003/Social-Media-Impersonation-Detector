@@ -22,6 +22,26 @@ logger = logging.getLogger(__name__)
 
 _SAFE_ID_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _FORMAT_TO_EXT = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}
+DEFAULT_MAX_IMAGE_PIXELS = 25_000_000
+
+
+def verify_response_peer_ip(response) -> None:
+    """Reject connections whose resolved peer socket IP is private, loopback, or metadata."""
+    raw_sock = getattr(getattr(getattr(response, "raw", None), "_connection", None), "sock", None)
+    if raw_sock is None or not hasattr(raw_sock, "getpeername"):
+        return
+    try:
+        peer = raw_sock.getpeername()
+        if isinstance(peer, tuple) and peer:
+            ip_str = str(peer[0]).split("%")[0]
+            if _is_disallowed_ip(ip_str):
+                raise SecurityValidationError(
+                    "Remote connection resolved to a restricted IP address."
+                )
+    except SecurityValidationError:
+        raise
+    except (OSError, ValueError):
+        pass
 
 
 class SecurityValidationError(ValueError):
@@ -123,10 +143,16 @@ def validate_external_url(
     return raw
 
 
-def _verify_and_save_image_bytes(raw_bytes: bytes, dest_path: Path) -> str:
-    """Verify image integrity with Pillow and re-save safely to strip EXIF/polyglot payloads."""
+def _verify_and_save_image_bytes(
+    raw_bytes: bytes, dest_path: Path, max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS
+) -> str:
+    """Verify image integrity and pixel bounds with Pillow, stripping EXIF/polyglot payloads."""
     try:
         with Image.open(BytesIO(raw_bytes)) as img:
+            if (img.width * img.height) > max_pixels:
+                raise SecurityValidationError(
+                    f"Image dimensions ({img.width}x{img.height}) exceed maximum allowed pixel limit."
+                )
             img.verify()
         with Image.open(BytesIO(raw_bytes)) as img:
             fmt = (img.format or "").upper()
@@ -143,7 +169,7 @@ def _verify_and_save_image_bytes(raw_bytes: bytes, dest_path: Path) -> str:
             return _FORMAT_TO_EXT[fmt]
     except SecurityValidationError:
         raise
-    except (UnidentifiedImageError, OSError, ValueError) as exc:
+    except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError) as exc:
         raise SecurityValidationError("Uploaded or downloaded file is not a valid image.") from exc
 
 
@@ -152,6 +178,7 @@ def validate_uploaded_image(
     upload_dir: Path,
     allowed_extensions: Iterable[str],
     max_bytes: int,
+    max_pixels: int = DEFAULT_MAX_IMAGE_PIXELS,
 ) -> Tuple[Optional[Path], Optional[str]]:
     """Validate an uploaded image and store it under a random UUID filename.
 
@@ -175,12 +202,18 @@ def validate_uploaded_image(
             f"Uploaded image exceeds maximum size of {max_bytes // (1024 * 1024)} MB."
         )
 
-    # Probe image format before deciding final safe filename
+    # Probe image format and dimensions before deciding final safe filename
     temp_probe = BytesIO(raw_bytes)
     try:
         with Image.open(temp_probe) as img:
+            if (img.width * img.height) > max_pixels:
+                raise SecurityValidationError(
+                    f"Image dimensions ({img.width}x{img.height}) exceed maximum allowed pixel limit."
+                )
             fmt = (img.format or "").upper()
-    except (UnidentifiedImageError, OSError) as exc:
+    except SecurityValidationError:
+        raise
+    except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise SecurityValidationError("File content is not a recognized image.") from exc
 
     safe_ext = _FORMAT_TO_EXT.get(fmt)
@@ -189,7 +222,7 @@ def validate_uploaded_image(
 
     filename = f"{uuid.uuid4().hex}.{safe_ext}"
     dest_path = upload_dir / filename
-    _verify_and_save_image_bytes(raw_bytes, dest_path)
+    _verify_and_save_image_bytes(raw_bytes, dest_path, max_pixels=max_pixels)
     return dest_path, filename
 
 
@@ -235,6 +268,8 @@ def safe_download_image(
         raise SecurityValidationError("No HTTP response received.")
 
     try:
+        if session is None:
+            verify_response_peer_ip(response)
         if response.status_code != 200:
             raise SecurityValidationError(
                 f"Image download failed with HTTP {response.status_code}."

@@ -6,12 +6,18 @@ import base64
 import logging
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
+from urllib.parse import urlparse
 
 from config import AppConfig
 from image_compare import ImageComparisonResult, compare_profile_images
-from scraper.api_providers import fetch_meta_profile_official, fetch_x_profile_official
+from scraper.api_providers import (
+    fetch_meta_profile_official,
+    fetch_public_profile_metadata,
+    fetch_x_profile_official,
+)
 from scraper.base import ScrapedProfile, ScraperStatus
 from scraper.facebook_scraper import FacebookScraper
 from scraper.instagram_scraper import InstagramScraper
@@ -28,6 +34,8 @@ from services.search import (
     PlatformSearchService,
     SearchCandidate,
     SearchError,
+    classify_social_url,
+    generate_probe_candidates,
     parse_manual_profile_urls,
     search_social_candidates,
 )
@@ -64,6 +72,7 @@ class ScanRequest:
         candidate_image_path: Optional[Path] = None,
         candidate_image_paths: Optional[List[tuple[Path, str]]] = None,
         detection_config: Optional[DetectionConfig] = None,
+        owner_id: str = "",
     ) -> None:
         self.name = name
         self.username = username
@@ -78,6 +87,7 @@ class ScanRequest:
         if candidate_image_path and not self.candidate_image_paths:
             self.candidate_image_paths = [(candidate_image_path, candidate_image_path.name)]
         self.detection_config = detection_config or DetectionConfig()
+        self.owner_id = owner_id
 
 
 def _file_to_b64(path: Optional[str | Path]) -> Optional[str]:
@@ -107,19 +117,24 @@ class ScanJobManager:
     def __init__(
         self,
         config: AppConfig,
-        max_workers: int = 2,
+        max_workers: Optional[int] = None,
         max_jobs: int = 100,
         search_fn: Optional[Callable[..., List[SearchCandidate]]] = None,
     ) -> None:
         self.config = config
-        self._executor = ThreadPoolExecutor(max_workers=max_workers)
-        self.results_manager = ResultsManager(max_jobs=max_jobs)
+        workers = max_workers if max_workers is not None else max(2, config.scan_workers)
+        self._executor = ThreadPoolExecutor(max_workers=workers)
+        self.results_manager = ResultsManager(
+            max_jobs=max_jobs,
+            db_path=config.base_dir / "instance" / "sentinel.db",
+        )
         self._custom_search_fn = search_fn
 
     def _build_job_state(self, job_id: str, req: ScanRequest) -> JobState:
         cfg = req.detection_config
         return JobState(
             job_id=job_id,
+            owner_id=req.owner_id,
             name=req.name or req.username or "(Image-Only Scan)",
             username=req.username,
             bio=req.bio,
@@ -128,6 +143,7 @@ class ScanJobManager:
             platforms=list(cfg.platforms),
             uploaded_image_b64=req.uploaded_image_b64,
             uploaded_image_mime=req.uploaded_image_mime,
+            detection_config=asdict(cfg),
         )
 
     def submit_scan(self, req: ScanRequest) -> str:
@@ -144,22 +160,22 @@ class ScanJobManager:
         state = self._build_job_state(job_id, req)
         self.results_manager.register(state)
         self._run_job(job_id, req)
-        return self.get_job(job_id) or state.to_dict()
+        return self.get_job(job_id, owner_id=req.owner_id or None) or state.to_dict()
 
-    def get_job(self, job_id: str) -> Optional[Dict[str, Any]]:
-        return self.results_manager.get_job(job_id)
+    def get_job(self, job_id: str, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        return self.results_manager.get_job(job_id, owner_id=owner_id)
 
-    def list_jobs(self) -> List[Dict[str, Any]]:
-        return self.results_manager.list_jobs()
+    def list_jobs(self, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        return self.results_manager.list_jobs(owner_id=owner_id)
 
-    def get_latest_job(self) -> Optional[Dict[str, Any]]:
-        return self.results_manager.get_latest_job()
+    def get_latest_job(self, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        return self.results_manager.get_latest_job(owner_id=owner_id)
 
-    def get_dashboard_metrics(self) -> Dict[str, int]:
-        return self.results_manager.get_dashboard_metrics()
+    def get_dashboard_metrics(self, owner_id: Optional[str] = None) -> Dict[str, int]:
+        return self.results_manager.get_dashboard_metrics(owner_id=owner_id)
 
-    def delete_job(self, job_id: str) -> bool:
-        return self.results_manager.delete_job(job_id)
+    def delete_job(self, job_id: str, owner_id: Optional[str] = None) -> bool:
+        return self.results_manager.delete_job(job_id, owner_id=owner_id)
 
     def set_review_status(
         self,
@@ -167,9 +183,14 @@ class ScanJobManager:
         candidate_id: str,
         review_status: Optional[str] = None,
         analyst_notes: Optional[str] = None,
+        owner_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         return self.results_manager.set_review_status(
-            job_id, candidate_id, review_status=review_status, analyst_notes=analyst_notes
+            job_id,
+            candidate_id,
+            review_status=review_status,
+            analyst_notes=analyst_notes,
+            owner_id=owner_id,
         )
 
     def _resolve_serpapi_key(self) -> str:
@@ -187,7 +208,7 @@ class ScanJobManager:
 
     def _discover_candidates(
         self, job_id: str, req: ScanRequest
-    ) -> tuple[List[SearchCandidate], List[str]]:
+    ) -> tuple[List[SearchCandidate], List[str], Dict[str, ScrapedProfile]]:
         cfg = req.detection_config
         manual = parse_manual_profile_urls(
             req.manual_urls_text, max_results=self.config.scan_max_results
@@ -197,6 +218,8 @@ class ScanJobManager:
             sources_queried.append("Manual Profile URLs")
 
         discovered: List[SearchCandidate] = []
+        probed_candidates: List[SearchCandidate] = []
+        preloaded_profiles: Dict[str, ScrapedProfile] = {}
         serpapi_key = self._resolve_serpapi_key()
         search_service = PlatformSearchService(
             api_key=serpapi_key,
@@ -237,7 +260,69 @@ class ScanJobManager:
                         self.results_manager.append_warning(job_id, w)
                 except SearchError as exc:
                     self.results_manager.append_warning(job_id, f"Web discovery warning: {exc}")
-            elif not manual:
+            elif not manual and not self.config.enable_public_metadata_fetch:
+                pass  # Warning handled below if probing also finds nothing
+
+            # Direct public handle probing for profiles not indexed by Google
+            if self.config.enable_public_metadata_fetch and self._custom_search_fn is None:
+                already_seen = {c.url.lower() for c in manual + discovered}
+                probe_list = [
+                    p
+                    for p in generate_probe_candidates(
+                        username=req.username,
+                        name="" if cfg.mode == "username_only" else req.name,
+                        platforms=cfg.platforms,
+                    )
+                    if p.url.lower() not in already_seen
+                ]
+                if probe_list:
+                    self.config.scraped_folder.mkdir(parents=True, exist_ok=True)
+                    probe_timeout = min(self.config.request_timeout, 6)
+                    needs_avatar = cfg.mode in {"image_only", "combined", "advanced"} and cfg.use_image
+
+                    def _probe_one(item: tuple[int, SearchCandidate]) -> tuple[SearchCandidate, ScrapedProfile]:
+                        p_idx, cand = item
+                        safe_h = sanitize_identifier(cand.handle or "probe")
+                        save_p = (
+                            self.config.scraped_folder
+                            / f"{job_id}_p{p_idx}_{safe_h}_{cand.platform[:2]}_probe.jpg"
+                        )
+                        prof = fetch_public_profile_metadata(
+                            profile_url=cand.url,
+                            platform=cand.platform,
+                            save_path=save_p,
+                            handle=cand.handle,
+                            timeout=probe_timeout,
+                            max_download_bytes=self.config.max_image_download_bytes,
+                        )
+                        if not needs_avatar and prof.image_path:
+                            _safe_unlink(prof.image_path)
+                            prof.image_path = None
+                        return cand, prof
+
+                    probed_urls_seen: set[str] = set()
+                    with ThreadPoolExecutor(max_workers=min(6, len(probe_list))) as pool:
+                        for cand, prof in pool.map(_probe_one, enumerate(probe_list)):
+                            if prof.status == ScraperStatus.OK:
+                                resolved = classify_social_url(prof.url)
+                                if resolved and resolved[0] == cand.platform:
+                                    cand.url = resolved[1]
+                                    cand.handle = resolved[2]
+                                probe_key = cand.url.lower()
+                                if probe_key in already_seen or probe_key in probed_urls_seen:
+                                    if prof.image_path:
+                                        _safe_unlink(prof.image_path)
+                                    continue
+                                probed_urls_seen.add(probe_key)
+                                cand.title = prof.display_name or cand.handle
+                                cand.snippet = prof.bio
+                                probed_candidates.append(cand)
+                                preloaded_profiles[cand.url] = prof
+
+                    if probed_candidates:
+                        sources_queried.append("Direct Handle Probe")
+
+            if self._custom_search_fn is None and not serpapi_key and not manual and not probed_candidates:
                 self.results_manager.append_warning(
                     job_id,
                     "SERPAPI_KEY is not configured. Provide SERPAPI_KEY in .env for automatic discovery, "
@@ -265,7 +350,7 @@ class ScanJobManager:
 
         merged: List[SearchCandidate] = []
         seen = set()
-        for cand in manual + discovered:
+        for cand in manual + discovered + probed_candidates:
             key = cand.url.lower()
             if key not in seen:
                 seen.add(key)
@@ -273,23 +358,28 @@ class ScanJobManager:
             if len(merged) >= self.config.scan_max_results:
                 break
 
-        return merged, list(dict.fromkeys(sources_queried))
+        return merged, list(dict.fromkeys(sources_queried)), preloaded_profiles
 
     def _fetch_platform_profiles(
-        self, job_id: str, candidates: List[SearchCandidate], req: ScanRequest
+        self,
+        job_id: str,
+        candidates: List[SearchCandidate],
+        req: ScanRequest,
+        preloaded_profiles: Optional[Dict[str, ScrapedProfile]] = None,
     ) -> Dict[str, ScrapedProfile]:
         """Retrieve profiles per platform when image/profile scraping is needed and configured."""
-        profiles: Dict[str, ScrapedProfile] = {}
+        profiles: Dict[str, ScrapedProfile] = dict(preloaded_profiles or {})
         cfg = req.detection_config
         needs_avatar = cfg.mode in {"image_only", "combined", "advanced"} and cfg.use_image
         if not needs_avatar:
             for cand in candidates:
-                profiles[cand.url] = ScrapedProfile(
-                    url=cand.url,
-                    platform=cand.platform,
-                    handle=cand.handle,
-                    status=ScraperStatus.OK,
-                )
+                if cand.url not in profiles:
+                    profiles[cand.url] = ScrapedProfile(
+                        url=cand.url,
+                        platform=cand.platform,
+                        handle=cand.handle,
+                        status=ScraperStatus.OK,
+                    )
             return profiles
 
         by_platform: Dict[str, List[SearchCandidate]] = {}
@@ -298,7 +388,7 @@ class ScanJobManager:
 
         self.config.scraped_folder.mkdir(parents=True, exist_ok=True)
 
-        # 1. X / Twitter
+        # 1. X / Twitter official API first (if X_BEARER_TOKEN configured)
         for cand in by_platform.get("twitter", []):
             safe_handle = sanitize_identifier(cand.handle or "x")
             save_path = self.config.scraped_folder / f"{job_id}_{safe_handle}_x.jpg"
@@ -312,7 +402,44 @@ class ScanJobManager:
                     max_download_bytes=self.config.max_image_download_bytes,
                 )
 
-        remaining_x = [c for c in by_platform.get("twitter", []) if c.url not in profiles]
+        # 2. Public OpenGraph metadata (og:image) for IG, FB, and remaining X without login walls
+        if self.config.enable_public_metadata_fetch:
+            pub_targets = [
+                cand
+                for plat in ("instagram", "facebook", "twitter")
+                for cand in by_platform.get(plat, [])
+                if cand.url not in profiles
+            ]
+            if pub_targets:
+                pub_timeout = min(self.config.request_timeout, 10)
+
+                def _fetch_pub(item: tuple[int, SearchCandidate]) -> tuple[str, ScrapedProfile]:
+                    f_idx, cand = item
+                    safe_handle = sanitize_identifier(cand.handle or cand.platform[:2])
+                    save_path = (
+                        self.config.scraped_folder
+                        / f"{job_id}_og{f_idx}_{safe_handle}_{cand.platform[:2]}.jpg"
+                    )
+                    prof = fetch_public_profile_metadata(
+                        profile_url=cand.url,
+                        platform=cand.platform,
+                        save_path=save_path,
+                        handle=cand.handle,
+                        timeout=pub_timeout,
+                        max_download_bytes=self.config.max_image_download_bytes,
+                    )
+                    return cand.url, prof
+
+                with ThreadPoolExecutor(max_workers=min(6, len(pub_targets))) as pool:
+                    for url_key, prof in pool.map(_fetch_pub, enumerate(pub_targets)):
+                        profiles[url_key] = prof
+
+        # 3. Optional Selenium fallback only for profiles still missing an avatar
+        remaining_x = [
+            c
+            for c in by_platform.get("twitter", [])
+            if c.url not in profiles or not profiles[c.url].image_path
+        ]
         if remaining_x:
             if (
                 self.config.enable_selenium_scraping
@@ -328,21 +455,28 @@ class ScanJobManager:
                     for cand in remaining_x:
                         safe_handle = sanitize_identifier(cand.handle or "x")
                         save_path = self.config.scraped_folder / f"{job_id}_{safe_handle}_x.jpg"
-                        profiles[cand.url] = scraper.fetch_profile(
+                        scraped_prof = scraper.fetch_profile(
                             cand.url, save_path, handle=cand.handle
                         )
+                        prev = profiles.get(cand.url)
+                        if scraped_prof.image_path or not prev:
+                            profiles[cand.url] = scraped_prof
             else:
                 for cand in remaining_x:
-                    profiles[cand.url] = ScrapedProfile(
-                        url=cand.url,
-                        platform="twitter",
-                        handle=cand.handle,
-                        status=ScraperStatus.UNCONFIGURED,
-                        error_message="X API token and scraper credentials not configured.",
-                    )
+                    if cand.url not in profiles:
+                        profiles[cand.url] = ScrapedProfile(
+                            url=cand.url,
+                            platform="twitter",
+                            handle=cand.handle,
+                            status=ScraperStatus.UNCONFIGURED,
+                            error_message="X API token and scraper credentials not configured.",
+                        )
 
-        # 2. Instagram
-        ig_cands = by_platform.get("instagram", [])
+        ig_cands = [
+            c
+            for c in by_platform.get("instagram", [])
+            if c.url not in profiles or not profiles[c.url].image_path
+        ]
         if ig_cands:
             if (
                 self.config.enable_selenium_scraping
@@ -358,11 +492,16 @@ class ScanJobManager:
                     for cand in ig_cands:
                         safe_handle = sanitize_identifier(cand.handle or "ig")
                         save_path = self.config.scraped_folder / f"{job_id}_{safe_handle}_ig.jpg"
-                        profiles[cand.url] = scraper.fetch_profile(
+                        scraped_prof = scraper.fetch_profile(
                             cand.url, save_path, handle=cand.handle
                         )
+                        prev = profiles.get(cand.url)
+                        if scraped_prof.image_path or not prev:
+                            profiles[cand.url] = scraped_prof
             else:
                 for cand in ig_cands:
+                    if cand.url in profiles:
+                        continue
                     if self.config.meta_access_token:
                         profiles[cand.url] = fetch_meta_profile_official(
                             cand.handle,
@@ -380,8 +519,11 @@ class ScanJobManager:
                             error_message="Instagram scraper credentials not configured.",
                         )
 
-        # 3. Facebook
-        fb_cands = by_platform.get("facebook", [])
+        fb_cands = [
+            c
+            for c in by_platform.get("facebook", [])
+            if c.url not in profiles or not profiles[c.url].image_path
+        ]
         if fb_cands:
             if (
                 self.config.enable_selenium_scraping
@@ -397,20 +539,24 @@ class ScanJobManager:
                     for cand in fb_cands:
                         safe_handle = sanitize_identifier(cand.handle or "fb")
                         save_path = self.config.scraped_folder / f"{job_id}_{safe_handle}_fb.jpg"
-                        profiles[cand.url] = scraper.fetch_profile(
+                        scraped_prof = scraper.fetch_profile(
                             cand.url, save_path, handle=cand.handle
                         )
+                        prev = profiles.get(cand.url)
+                        if scraped_prof.image_path or not prev:
+                            profiles[cand.url] = scraped_prof
             else:
                 for cand in fb_cands:
-                    profiles[cand.url] = ScrapedProfile(
-                        url=cand.url,
-                        platform="facebook",
-                        handle=cand.handle,
-                        status=ScraperStatus.UNCONFIGURED,
-                        error_message="Facebook scraper credentials not configured.",
-                    )
+                    if cand.url not in profiles:
+                        profiles[cand.url] = ScrapedProfile(
+                            url=cand.url,
+                            platform="facebook",
+                            handle=cand.handle,
+                            status=ScraperStatus.UNCONFIGURED,
+                            error_message="Facebook scraper credentials not configured.",
+                        )
 
-        # 4. LinkedIn (metadata-only via discovery; no automated login scraping)
+        # 4. LinkedIn (metadata-only; no automated login scraping)
         for cand in by_platform.get("linkedin", []):
             profiles[cand.url] = ScrapedProfile(
                 url=cand.url,
@@ -420,7 +566,28 @@ class ScanJobManager:
                 error_message="LinkedIn live scraping disabled; assessed via discovery metadata.",
             )
 
-        # Fallback: if a reverse-image result brought a thumbnail_url and live scraping failed/unconfigured
+        # 5. Google Images headshot enrichment for LinkedIn (IG/FB/X use exact og:image / official API)
+        serpapi_key = self._resolve_serpapi_key()
+        if serpapi_key:
+            missing_cands = [
+                c
+                for c in candidates
+                if c.platform == "linkedin"
+                and not c.thumbnail_url
+                and (c.url not in profiles or not profiles[c.url].image_path)
+            ]
+            if missing_cands:
+                thumb_map = PlatformSearchService(
+                    api_key=serpapi_key,
+                    timeout=self.config.request_timeout,
+                ).find_profile_thumbnails(
+                    missing_cands, name=req.name, username=req.username
+                )
+                for cand in missing_cands:
+                    if cand.url in thumb_map:
+                        cand.thumbnail_url = thumb_map[cand.url]
+
+        # 6. Download any reverse-image or Google Images thumbnail_url when profile lacks local image
         for cand in candidates:
             prof = profiles.get(cand.url)
             if prof and not prof.image_path and cand.thumbnail_url:
@@ -442,6 +609,74 @@ class ScanJobManager:
                     pass
 
         return profiles
+
+    @staticmethod
+    def _deduplicate_scraped_candidates(
+        candidates: List[SearchCandidate],
+        scraped_map: Dict[str, ScrapedProfile],
+    ) -> tuple[List[SearchCandidate], Dict[str, ScrapedProfile]]:
+        """Collapse candidates that redirected to or share the exact same canonical profile."""
+        deduped: List[SearchCandidate] = []
+        updated_map: Dict[str, ScrapedProfile] = {}
+        seen_urls: set[str] = set()
+        seen_profile_assets: set[tuple[str, str, str]] = set()
+        kept_image_paths: set[str] = set()
+
+        for cand in candidates:
+            scraped = scraped_map.get(
+                cand.url,
+                ScrapedProfile(
+                    url=cand.url,
+                    platform=cand.platform,
+                    handle=cand.handle,
+                    status=ScraperStatus.UNSUPPORTED,
+                ),
+            )
+            effective_cand = cand
+            resolved = classify_social_url(scraped.url) if scraped.url else None
+            if resolved and resolved[0] == cand.platform and cand.source != "manual":
+                effective_cand = SearchCandidate(
+                    url=resolved[1],
+                    platform=cand.platform,
+                    handle=resolved[2],
+                    title=cand.title,
+                    snippet=cand.snippet,
+                    source=cand.source,
+                    thumbnail_url=cand.thumbnail_url,
+                )
+
+            url_key = (
+                resolved[1].lower()
+                if resolved and resolved[0] == cand.platform
+                else effective_cand.url.lower()
+            )
+            img_path = urlparse(scraped.image_url).path.strip() if scraped.image_url else ""
+            disp_norm = (scraped.display_name or "").strip().lower()
+            asset_key = (
+                (cand.platform, img_path, disp_norm)
+                if cand.source != "manual" and len(img_path) > 16 and disp_norm
+                else None
+            )
+
+            is_dup = url_key in seen_urls or (
+                asset_key is not None and asset_key in seen_profile_assets
+            )
+            if is_dup:
+                if scraped.image_path and scraped.image_path not in kept_image_paths:
+                    _safe_unlink(scraped.image_path)
+                continue
+
+            seen_urls.add(url_key)
+            seen_urls.add(effective_cand.url.lower())
+            if asset_key is not None:
+                seen_profile_assets.add(asset_key)
+            if scraped.image_path:
+                kept_image_paths.add(scraped.image_path)
+
+            deduped.append(effective_cand)
+            updated_map[effective_cand.url] = scraped
+
+        return deduped, updated_map
 
     def _run_job(self, job_id: str, req: ScanRequest) -> None:
         downloaded_ref_path: Optional[Path] = None
@@ -475,7 +710,9 @@ class ScanJobManager:
                     )
                     downloaded_ref_path = None
 
-            candidates, sources_queried = self._discover_candidates(job_id, req)
+            candidates, sources_queried, preloaded_profiles = self._discover_candidates(
+                job_id, req
+            )
             if req.candidate_image_paths:
                 sources_queried.append("Direct Uploaded Suspect Images")
             sources_queried = list(dict.fromkeys(sources_queried))
@@ -492,8 +729,27 @@ class ScanJobManager:
             )
 
             scraped_map = (
-                self._fetch_platform_profiles(job_id, candidates, req) if candidates else {}
+                self._fetch_platform_profiles(
+                    job_id, candidates, req, preloaded_profiles=preloaded_profiles
+                )
+                if candidates
+                else {}
             )
+            if candidates:
+                candidates, scraped_map = self._deduplicate_scraped_candidates(
+                    candidates, scraped_map
+                )
+                extra_screenshots = (
+                    len(req.candidate_image_paths)
+                    if not any(c.source == "manual" for c in candidates)
+                    else 0
+                )
+                total_items = len(candidates) + extra_screenshots
+                self.results_manager.update_job(
+                    job_id,
+                    total=total_items,
+                    message=f"Analyzing {total_items} unique candidate item(s)...",
+                )
             legit = LegitimateAccountInput(
                 name=req.name,
                 username=req.username,
@@ -618,11 +874,46 @@ class ScanJobManager:
                     -(r["risk_score"] if r["risk_score"] is not None else -1.0),
                 )
             )
+            before_filter = len(results)
+            results = [
+                r
+                for r in results
+                if (
+                    r.get("source") in {"manual", "manual_upload"}
+                    or (
+                        r.get("scrape_status") != "not_found"
+                        and (
+                            r.get("candidate_label") in {"Strong candidate", "Possible candidate"}
+                            or r.get("both_name_and_image_matched")
+                            or r.get("face_match") is True
+                            or r.get("exact_match") is True
+                            or (
+                                r.get("image_match_score") is not None
+                                and r["image_match_score"] >= cfg.image_threshold
+                            )
+                            or (
+                                r.get("display_name_score") is not None
+                                and r["display_name_score"] >= 85.0
+                            )
+                            or (
+                                r.get("username_score") is not None
+                                and r["username_score"] >= 85.0
+                            )
+                        )
+                    )
+                )
+            ]
+            filtered_out = before_filter - len(results)
+            done_msg = (
+                f"Scan complete. Showing {len(results)} close match(es) ({filtered_out} low-match profile(s) filtered out)."
+                if filtered_out > 0
+                else "Scan complete."
+            )
             self.results_manager.update_job(
                 job_id,
                 status="completed",
                 results=results,
-                message="Scan complete.",
+                message=done_msg,
             )
         except Exception as exc:
             logger.exception("Unhandled error in scan job %s", job_id)
@@ -658,6 +949,8 @@ class ScanJobManager:
             "platform": cand_data.platform,
             "handle": cand_data.handle,
             "display_name": cand_data.display_name or cand_data.search_title,
+            "bio_text": cand_data.bio_text,
+            "search_title": cand_data.search_title,
             "search_snippet": cand_data.search_snippet,
             "source": cand_data.source,
             "scrape_status": cand_data.scrape_status,

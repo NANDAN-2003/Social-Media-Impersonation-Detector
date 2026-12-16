@@ -3,7 +3,7 @@
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from scraper.api_providers import fetch_x_profile_official
+from scraper.api_providers import fetch_public_profile_metadata, fetch_x_profile_official
 from scraper.base import ScraperStatus
 from scraper.facebook_scraper import FacebookScraper
 from scraper.instagram_scraper import InstagramScraper
@@ -65,3 +65,72 @@ def test_x_official_api_provider_success(mock_get, mock_dl, tmp_path: Path):
     assert profile.bio == "Security Engineer"
     assert profile.image_path == str(save_path)
     mock_dl.assert_called_once()
+
+
+def test_fetch_public_profile_metadata_extracts_og_image_and_title(tmp_path: Path):
+    mock_session = MagicMock()
+    html_body = (
+        b'<html><head>'
+        b'<meta property="og:title" content="Drishant Drisanth (@dh__risanth) \xe2\x80\xa2 Instagram">'
+        b'<meta property="og:description" content="554 Followers">'
+        b'<meta property="og:image" content="https://scontent.cdninstagram.com/v/avatar.jpg?a=1&amp;b=2">'
+        b'</head></html>'
+    )
+    mock_resp = MagicMock()
+    mock_resp.is_redirect = False
+    mock_resp.is_permanent_redirect = False
+    mock_resp.status_code = 200
+    mock_resp.iter_content.return_value = [html_body]
+    mock_session.get.return_value = mock_resp
+
+    save_path = tmp_path / "ig_og.jpg"
+    with patch("scraper.api_providers.safe_download_image", return_value=save_path) as mock_dl:
+        prof = fetch_public_profile_metadata(
+            profile_url="https://www.instagram.com/dh__risanth/",
+            platform="instagram",
+            save_path=save_path,
+            handle="dh__risanth",
+            session=mock_session,
+        )
+
+    assert prof.status == ScraperStatus.OK
+    assert prof.display_name == "Drishant Drisanth"
+    assert prof.bio == "554 Followers"
+    assert prof.image_path == str(save_path)
+    assert mock_dl.call_args[0][0] == "https://scontent.cdninstagram.com/v/avatar.jpg?a=1&b=2"
+
+
+def test_fetch_public_profile_metadata_returns_redirected_url(tmp_path: Path):
+    mock_session = MagicMock()
+    redir = MagicMock()
+    redir.is_redirect = True
+    redir.is_permanent_redirect = True
+    redir.headers = {"Location": "https://www.facebook.com/Cristiano/"}
+
+    final_resp = MagicMock()
+    final_resp.is_redirect = False
+    final_resp.is_permanent_redirect = False
+    final_resp.status_code = 200
+    final_resp.iter_content.return_value = [
+        b'<html><head>'
+        b'<meta property="og:title" content="Cristiano Ronaldo">'
+        b'<meta property="og:image" content="https://scontent.xx.fbcdn.net/v/t39.30808-1/avatar_id_12345.jpg">'
+        b'</head></html>'
+    ]
+    mock_session.get.side_effect = [redir, final_resp]
+
+    save_path = tmp_path / "fb_redir.jpg"
+    with (
+        patch("scraper.api_providers.validate_external_url", side_effect=lambda u, **kwargs: u),
+        patch("scraper.api_providers.safe_download_image", return_value=save_path),
+    ):
+        prof = fetch_public_profile_metadata(
+            profile_url="https://www.facebook.com/cristiano.ronaldo/",
+            platform="facebook",
+            save_path=save_path,
+            handle="cristiano.ronaldo",
+            session=mock_session,
+        )
+
+    assert prof.status == ScraperStatus.OK
+    assert prof.url == "https://www.facebook.com/Cristiano/"
