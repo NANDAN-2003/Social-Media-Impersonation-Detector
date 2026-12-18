@@ -6,12 +6,24 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from selenium.common.exceptions import TimeoutException, WebDriverException
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
+try:
+    from selenium.common.exceptions import TimeoutException, WebDriverException
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+except ImportError:  # pragma: no cover - lightweight cloud builds without Selenium
+    TimeoutException = TimeoutError  # type: ignore
+    WebDriverException = RuntimeError  # type: ignore
+    By = None  # type: ignore
+    EC = None  # type: ignore
+    WebDriverWait = None  # type: ignore
 
-from scraper.base import BasePlatformScraper, ScrapedProfile, ScraperStatus
+from scraper.base import (
+    BasePlatformScraper,
+    ScrapedProfile,
+    ScraperStatus,
+    is_selenium_available,
+)
 from services.security import SecurityValidationError, safe_download_image, validate_external_url
 
 logger = logging.getLogger(__name__)
@@ -29,6 +41,12 @@ class FacebookScraper(BasePlatformScraper):
             return self._session_error
         if self._logged_in:
             return None
+        if not is_selenium_available():
+            self._session_error = (
+                ScraperStatus.UNSUPPORTED,
+                "Browser scraping unavailable in lightweight cloud deployment.",
+            )
+            return self._session_error
         if not self.username or not self.password:
             self._session_error = (
                 ScraperStatus.UNCONFIGURED,

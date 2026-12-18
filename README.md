@@ -27,15 +27,21 @@ A modular Flask investigation tool for assessing potential social media imperson
    ```
 
 2. **Install dependencies:**
-   ```powershell
-   pip install -r requirements.txt
-   ```
+   - Full local setup (includes `face_recognition` / `dlib`, Selenium, and `pytest`):
+     ```powershell
+     pip install -r requirements-local.txt
+     ```
+   - Lightweight runtime only (used for Vercel cloud deployments):
+     ```powershell
+     pip install -r requirements.txt
+     ```
 
 3. **Configure `.env`:**
    ```powershell
    Copy-Item .env.example .env
    ```
    - `FLASK_SECRET_KEY`: Random secret string for sessions/CSRF.
+   - `DATABASE_URL`: Optional PostgreSQL URL (e.g., Neon Postgres on Vercel); defaults to local SQLite (`instance/sentinel.db`).
    - `SERPAPI_KEY`: Optional SerpAPI key for automatic Google discovery across Instagram, Facebook, X/Twitter, and LinkedIn.
    - `X_BEARER_TOKEN`: Optional official X API v2 token.
    - Optional secondary credentials (`INSTAGRAM_*`, `FACEBOOK_*`, `TWITTER_*`) for Selenium retrieval when permitted.

@@ -115,3 +115,43 @@ def test_auth_rate_limit_and_private_upload_folders(tmp_path: Path):
 
     throttled = client.post("/login", data={"username": "nobody", "password": "wrongpassword"})
     assert throttled.status_code == 429
+
+
+def test_vercel_config_uses_tmp_and_sync_redirect(tmp_path: Path):
+    import tempfile
+
+    vercel_cfg = AppConfig(is_vercel=True)
+    tmp_root = str(Path(tempfile.gettempdir())).replace("\\", "/").lower()
+    assert str(vercel_cfg.upload_folder).replace("\\", "/").lower().startswith(tmp_root)
+    assert str(vercel_cfg.scraped_folder).replace("\\", "/").lower().startswith(tmp_root)
+    assert str(vercel_cfg.db_path).replace("\\", "/").lower().startswith(tmp_root)
+
+    from services.db import is_postgres_url
+
+    assert is_postgres_url("postgresql://user:pass@ep-cool.neon.tech/neondb?sslmode=require")
+    assert not is_postgres_url("")
+
+    cfg = _auth_cfg(tmp_path)
+    cfg.is_vercel = True
+    app = create_app(cfg)
+    client = app.test_client()
+    client.post(
+        "/register",
+        base_url="https://localhost",
+        data={"username": "vercel_user", "password": "Password123!", "confirm_password": "Password123!"},
+    )
+    resp = client.post(
+        "/investigate",
+        base_url="https://localhost",
+        data={
+            "detection_mode": "name_only",
+            "name": "Jane Doe",
+            "manual_urls": "https://x.com/janedoe",
+        },
+        follow_redirects=False,
+    )
+    assert resp.status_code == 302
+    assert "/scan/" in resp.headers["Location"]
+    page = client.get(resp.headers["Location"], base_url="https://localhost")
+    assert page.status_code == 200
+    assert b"Jane Doe" in page.data

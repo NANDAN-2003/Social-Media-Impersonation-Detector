@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from services.db import DatabaseBackend
+
 logger = logging.getLogger(__name__)
 VALID_REVIEW_STATUSES = {"unreviewed", "legitimate", "suspected", "ignored"}
 
@@ -87,84 +89,153 @@ def compute_summary(results: List[Dict[str, Any]]) -> Dict[str, int]:
     }
 
 
-class ResultsManager:
-    """Thread-safe store for scan jobs with optional SQLite persistence."""
+def _deserialize_job(raw_json: str) -> Optional[JobState]:
+    try:
+        data = json.loads(raw_json)
+        valid_fields = set(JobState.__dataclass_fields__.keys())
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        return JobState(**filtered)
+    except (ValueError, TypeError):
+        return None
 
-    def __init__(self, max_jobs: int = 100, db_path: Optional[Path] = None) -> None:
+
+class ResultsManager:
+    """Thread-safe store for scan jobs with SQLite and PostgreSQL (Neon) persistence."""
+
+    def __init__(
+        self,
+        max_jobs: int = 100,
+        db_path: Optional[Path] = None,
+        database_url: str = "",
+    ) -> None:
         self._lock = threading.Lock()
         self._jobs: Dict[str, JobState] = {}
         self._max_jobs = max_jobs
-        self._db_path = Path(db_path) if db_path else None
-        if self._db_path is not None:
-            self._init_db()
+        self._db = (
+            DatabaseBackend(db_path=db_path, database_url=database_url)
+            if (db_path is not None or (database_url or "").strip())
+            else None
+        )
+        self._schema_ready = False
+        if self._db is not None and not self._db.is_postgres:
+            self._ensure_schema()
             self._load_from_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        assert self._db_path is not None
-        conn = sqlite3.connect(str(self._db_path), timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
-
-    def _init_db(self) -> None:
-        assert self._db_path is not None
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        with self._connect() as conn:
+    def _ensure_schema(self) -> None:
+        if self._db is None or self._schema_ready:
+            return
+        with self._db.connect() as conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scan_jobs (
                     job_id TEXT PRIMARY KEY,
-                    created_at REAL NOT NULL,
+                    owner_id TEXT NOT NULL DEFAULT '',
+                    created_at DOUBLE PRECISION NOT NULL,
                     state_json TEXT NOT NULL
                 )
                 """
             )
+            try:
+                conn.execute(
+                    "ALTER TABLE scan_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
+                )
+            except Exception:
+                pass
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_scan_jobs_owner_created ON scan_jobs (owner_id, created_at DESC)"
+            )
+        self._schema_ready = True
 
     def _load_from_db(self) -> None:
-        assert self._db_path is not None
+        if self._db is None or self._db.is_postgres:
+            return
         try:
-            with self._connect() as conn:
+            with self._db.connect() as conn:
                 rows = conn.execute(
                     "SELECT state_json FROM scan_jobs ORDER BY created_at DESC LIMIT ?",
                     (self._max_jobs,),
                 ).fetchall()
-            valid_fields = set(JobState.__dataclass_fields__.keys())
             for (raw_json,) in rows:
-                data = json.loads(raw_json)
-                filtered = {k: v for k, v in data.items() if k in valid_fields}
-                state = JobState(**filtered)
-                # Interrupted scans from a prior server process should not stay stuck active
+                state = _deserialize_job(raw_json)
+                if state is None:
+                    continue
                 if state.status in {"queued", "searching", "analyzing"}:
                     state.status = "failed"
                     state.message = "Scan interrupted by server restart."
                 self._jobs[state.job_id] = state
-        except (sqlite3.Error, ValueError, TypeError) as exc:
+        except (sqlite3.Error, Exception) as exc:
             logger.warning("Could not load persisted jobs from SQLite: %s", exc)
 
     def _persist_job(self, state: JobState) -> None:
-        if self._db_path is None:
+        if self._db is None:
             return
         try:
+            self._ensure_schema()
             payload = json.dumps(asdict(state))
-            with self._connect() as conn:
+            with self._db.connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO scan_jobs (job_id, created_at, state_json)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(job_id) DO UPDATE SET state_json = excluded.state_json
+                    INSERT INTO scan_jobs (job_id, owner_id, created_at, state_json)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(job_id) DO UPDATE SET
+                        owner_id = excluded.owner_id,
+                        state_json = excluded.state_json
+                    """
+                    if not self._db.is_postgres
+                    else """
+                    INSERT INTO scan_jobs (job_id, owner_id, created_at, state_json)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (job_id) DO UPDATE SET
+                        owner_id = EXCLUDED.owner_id,
+                        state_json = EXCLUDED.state_json
                     """,
-                    (state.job_id, state.created_at, payload),
+                    (state.job_id, state.owner_id, state.created_at, payload),
                 )
-        except sqlite3.Error as exc:
-            logger.warning("Failed to persist job %s to SQLite: %s", state.job_id, exc)
+        except Exception as exc:
+            logger.warning("Failed to persist job %s: %s", state.job_id, exc)
 
     def _delete_from_db(self, job_id: str) -> None:
-        if self._db_path is None:
+        if self._db is None:
             return
         try:
-            with self._connect() as conn:
+            self._ensure_schema()
+            with self._db.connect() as conn:
                 conn.execute("DELETE FROM scan_jobs WHERE job_id = ?", (job_id,))
-        except sqlite3.Error as exc:
-            logger.warning("Failed to delete job %s from SQLite: %s", job_id, exc)
+        except Exception as exc:
+            logger.warning("Failed to delete job %s: %s", job_id, exc)
+
+    def _fetch_job_db(self, job_id: str) -> Optional[JobState]:
+        if self._db is None:
+            return None
+        self._ensure_schema()
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT state_json FROM scan_jobs WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return _deserialize_job(row[0]) if row else None
+
+    def _fetch_jobs_db(self, owner_id: Optional[str]) -> List[JobState]:
+        if self._db is None:
+            return []
+        self._ensure_schema()
+        with self._db.connect() as conn:
+            if owner_id is None:
+                rows = conn.execute(
+                    "SELECT state_json FROM scan_jobs ORDER BY created_at DESC LIMIT ?",
+                    (self._max_jobs,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT state_json FROM scan_jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?",
+                    (owner_id, self._max_jobs),
+                ).fetchall()
+        states: List[JobState] = []
+        for (raw_json,) in rows:
+            st = _deserialize_job(raw_json)
+            if st is not None:
+                states.append(st)
+        return states
 
     def register(self, state: JobState) -> None:
         with self._lock:
@@ -174,7 +245,10 @@ class ResultsManager:
 
     def get_job(self, job_id: str, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
-            job = self._jobs.get(job_id)
+            if self._db is not None and self._db.is_postgres:
+                job = self._fetch_job_db(job_id)
+            else:
+                job = self._jobs.get(job_id)
             if not job:
                 return None
             if owner_id is not None and job.owner_id != owner_id:
@@ -184,29 +258,29 @@ class ResultsManager:
     def list_jobs(self, owner_id: Optional[str] = None) -> List[Dict[str, Any]]:
         """Return stored investigations sorted newest-first, optionally scoped to owner_id."""
         with self._lock:
-            items = [
-                j for j in self._jobs.values() if owner_id is None or j.owner_id == owner_id
-            ]
-            ordered = sorted(items, key=lambda j: j.created_at, reverse=True)
+            if self._db is not None and self._db.is_postgres:
+                ordered = self._fetch_jobs_db(owner_id)
+            else:
+                items = [
+                    j for j in self._jobs.values() if owner_id is None or j.owner_id == owner_id
+                ]
+                ordered = sorted(items, key=lambda j: j.created_at, reverse=True)
             return [j.to_dict() for j in ordered]
 
     def get_latest_job(self, owner_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         """Return the most recent investigation, or None."""
-        with self._lock:
-            items = [
-                j for j in self._jobs.values() if owner_id is None or j.owner_id == owner_id
-            ]
-            if not items:
-                return None
-            latest = max(items, key=lambda j: j.created_at)
-            return latest.to_dict()
+        jobs = self.list_jobs(owner_id=owner_id)
+        return jobs[0] if jobs else None
 
     def get_dashboard_metrics(self, owner_id: Optional[str] = None) -> Dict[str, int]:
         """Compute aggregate real metrics across stored investigations."""
         with self._lock:
-            jobs = [
-                j for j in self._jobs.values() if owner_id is None or j.owner_id == owner_id
-            ]
+            if self._db is not None and self._db.is_postgres:
+                jobs = self._fetch_jobs_db(owner_id)
+            else:
+                jobs = [
+                    j for j in self._jobs.values() if owner_id is None or j.owner_id == owner_id
+                ]
             profiles_analyzed = sum(len(j.results) for j in jobs)
             potential_candidates = sum(
                 1
@@ -234,7 +308,10 @@ class ResultsManager:
     def delete_job(self, job_id: str, owner_id: Optional[str] = None) -> bool:
         """Delete an investigation by job_id. Returns True if found and permitted."""
         with self._lock:
-            job = self._jobs.get(job_id)
+            if self._db is not None and self._db.is_postgres:
+                job = self._fetch_job_db(job_id)
+            else:
+                job = self._jobs.get(job_id)
             if not job:
                 return False
             if owner_id is not None and job.owner_id != owner_id:
@@ -246,17 +323,23 @@ class ResultsManager:
     def update_job(self, job_id: str, **kwargs: Any) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
+            if not job and self._db is not None and self._db.is_postgres:
+                job = self._fetch_job_db(job_id)
             if not job:
                 return
             for k, v in kwargs.items():
                 setattr(job, k, v)
+            self._jobs[job_id] = job
             self._persist_job(job)
 
     def append_warning(self, job_id: str, warning: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
+            if not job and self._db is not None and self._db.is_postgres:
+                job = self._fetch_job_db(job_id)
             if job and warning not in job.warnings:
                 job.warnings.append(warning)
+                self._jobs[job_id] = job
                 self._persist_job(job)
 
     def set_review_status(
@@ -270,7 +353,10 @@ class ResultsManager:
         if review_status is not None and review_status not in VALID_REVIEW_STATUSES:
             raise ValueError(f"Invalid review status '{review_status}'.")
         with self._lock:
-            job = self._jobs.get(job_id)
+            if self._db is not None and self._db.is_postgres:
+                job = self._fetch_job_db(job_id)
+            else:
+                job = self._jobs.get(job_id)
             if not job:
                 return None
             if owner_id is not None and job.owner_id != owner_id:
@@ -281,6 +367,7 @@ class ResultsManager:
                         item["review_status"] = review_status
                     if analyst_notes is not None:
                         item["analyst_notes"] = analyst_notes[:1000]
+                    self._jobs[job_id] = job
                     self._persist_job(job)
                     return {
                         "candidate_id": candidate_id,

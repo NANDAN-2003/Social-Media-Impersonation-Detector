@@ -1,0 +1,10 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "fluid": true,
+  "functions": {
+    "app.py": {
+      "maxDuration": 120,
+      "excludeFiles": "{tests/**,instance/**,.venv/**,*.pdf,__pycache__/**,.pytest_cache/**}"
+    }
+  }
+}

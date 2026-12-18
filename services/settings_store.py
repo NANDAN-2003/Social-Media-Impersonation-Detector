@@ -6,9 +6,12 @@ import json
 import logging
 import os
 import threading
+import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List
+
+from services.db import DatabaseBackend
 
 logger = logging.getLogger(__name__)
 
@@ -41,14 +44,57 @@ class UserSettings:
 
 
 class SettingsStore:
-    """JSON file store for non-secret application settings."""
+    """JSON file or PostgreSQL store for non-secret application settings."""
 
-    def __init__(self, settings_path: Path) -> None:
+    def __init__(
+        self,
+        settings_path: Path,
+        database_url: str = "",
+        owner_key: str = "default",
+    ) -> None:
         self.settings_path = settings_path
+        self.owner_key = owner_key or "default"
         self._lock = threading.Lock()
+        self._db = (
+            DatabaseBackend(database_url=database_url)
+            if (database_url or "").strip()
+            else None
+        )
+        self._schema_ready = False
+
+    def _ensure_schema(self) -> None:
+        if self._db is None or self._schema_ready:
+            return
+        with self._db.connect() as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_settings (
+                    owner_key TEXT PRIMARY KEY,
+                    settings_json TEXT NOT NULL,
+                    updated_at DOUBLE PRECISION NOT NULL
+                )
+                """
+            )
+        self._schema_ready = True
 
     def load(self) -> UserSettings:
         with self._lock:
+            if self._db is not None and self._db.is_postgres:
+                try:
+                    self._ensure_schema()
+                    with self._db.connect() as conn:
+                        row = conn.execute(
+                            "SELECT settings_json FROM user_settings WHERE owner_key = ?",
+                            (self.owner_key,),
+                        ).fetchone()
+                    if not row:
+                        return UserSettings()
+                    raw = json.loads(row[0])
+                    return self._sanitize(raw) if isinstance(raw, dict) else UserSettings()
+                except Exception as exc:
+                    logger.warning("Failed to load DB settings (%s); using defaults.", exc)
+                    return UserSettings()
+
             if not self.settings_path.exists():
                 return UserSettings()
             try:
@@ -63,6 +109,22 @@ class SettingsStore:
     def save(self, data: Dict[str, Any]) -> UserSettings:
         clean = self._sanitize(data)
         with self._lock:
+            if self._db is not None and self._db.is_postgres:
+                self._ensure_schema()
+                payload = json.dumps(clean.to_dict())
+                with self._db.connect() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO user_settings (owner_key, settings_json, updated_at)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT (owner_key) DO UPDATE SET
+                            settings_json = EXCLUDED.settings_json,
+                            updated_at = EXCLUDED.updated_at
+                        """,
+                        (self.owner_key, payload, time.time()),
+                    )
+                return clean
+
             self.settings_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.settings_path.with_suffix(".json.tmp")
             tmp_path.write_text(json.dumps(clean.to_dict(), indent=2), encoding="utf-8")

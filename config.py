@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Set
@@ -57,8 +58,28 @@ class AppConfig:
     """Central configuration for the Social Media Impersonation Detector."""
 
     base_dir: Path = BASE_DIR
+    is_vercel: bool = field(default_factory=lambda: bool(os.getenv("VERCEL")))
+    database_url: str = field(
+        default_factory=lambda: _env_str("DATABASE_URL") or _env_str("POSTGRES_URL")
+    )
     upload_folder: Path = BASE_DIR / "instance" / "uploads"
     scraped_folder: Path = BASE_DIR / "instance" / "scraped"
+
+    def __post_init__(self) -> None:
+        if self.is_vercel:
+            tmp_root = Path(tempfile.gettempdir())
+            default_up = self.base_dir / "instance" / "uploads"
+            default_sc = self.base_dir / "instance" / "scraped"
+            if self.upload_folder == default_up:
+                self.upload_folder = tmp_root / "sentinel_uploads"
+            if self.scraped_folder == default_sc:
+                self.scraped_folder = tmp_root / "sentinel_scraped"
+
+    @property
+    def db_path(self) -> Path:
+        if self.is_vercel and self.base_dir == BASE_DIR:
+            return Path(tempfile.gettempdir()) / "sentinel.db"
+        return self.base_dir / "instance" / "sentinel.db"
 
     secret_key: str = field(
         default_factory=lambda: _env_str("FLASK_SECRET_KEY") or secrets.token_hex(32)

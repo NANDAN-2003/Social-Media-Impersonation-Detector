@@ -6,11 +6,18 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 from urllib.parse import urlparse
 
-from selenium import webdriver
-from selenium.webdriver.chrome.options import Options
+try:
+    from selenium import webdriver  # type: ignore
+    from selenium.webdriver.chrome.options import Options  # type: ignore
+
+    _SELENIUM_AVAILABLE = True
+except ImportError:  # pragma: no cover - lightweight cloud builds without Selenium
+    webdriver = None  # type: ignore
+    Options = None  # type: ignore
+    _SELENIUM_AVAILABLE = False
 
 from services.security import host_matches_domain
 
@@ -44,8 +51,15 @@ class ScrapedProfile:
     error_message: str = ""
 
 
-def create_headless_chrome(timeout: int = 15) -> webdriver.Chrome:
+def is_selenium_available() -> bool:
+    """Return True if Selenium WebDriver is installed."""
+    return _SELENIUM_AVAILABLE
+
+
+def create_headless_chrome(timeout: int = 15) -> Any:
     """Create a headless Chrome WebDriver with explicit page-load timeouts."""
+    if not _SELENIUM_AVAILABLE or webdriver is None or Options is None:
+        raise RuntimeError("Selenium is not installed in this environment.")
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--disable-gpu")
@@ -92,7 +106,7 @@ class BasePlatformScraper:
                 self.driver = None
                 self._logged_in = False
 
-    def _ensure_driver(self) -> webdriver.Chrome:
+    def _ensure_driver(self) -> Any:
         if self.driver is None:
             self.driver = create_headless_chrome(timeout=self.timeout)
         return self.driver

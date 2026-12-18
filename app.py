@@ -150,12 +150,17 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
     flask_app.config["WTF_CSRF_ENABLED"] = cfg.wtf_csrf_enabled
     flask_app.config["SESSION_COOKIE_HTTPONLY"] = True
     flask_app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+    flask_app.config["SESSION_COOKIE_SECURE"] = bool(cfg.is_vercel)
     flask_app.config["APP_CONFIG"] = cfg
 
     CSRFProtect(flask_app)
     job_manager = ScanJobManager(cfg)
-    auth_store = AuthStore(cfg.base_dir / "instance" / "sentinel.db")
-    settings_store = SettingsStore(cfg.base_dir / "instance" / "settings.json")
+    auth_store = AuthStore(db_path=cfg.db_path, database_url=cfg.database_url)
+    settings_store = SettingsStore(
+        cfg.base_dir / "instance" / "settings.json",
+        database_url=cfg.database_url,
+        owner_key="default",
+    )
     flask_app.config["JOB_MANAGER"] = job_manager
     flask_app.config["AUTH_STORE"] = auth_store
     flask_app.config["SETTINGS_STORE"] = settings_store
@@ -188,7 +193,11 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
         user = _current_user()
         if not user:
             return settings_store
-        return SettingsStore(cfg.base_dir / "instance" / f"settings_{user.user_id}.json")
+        return SettingsStore(
+            cfg.base_dir / "instance" / f"settings_{user.user_id}.json",
+            database_url=cfg.database_url,
+            owner_key=user.user_id,
+        )
 
     @flask_app.before_request
     def enforce_authentication():
@@ -368,6 +377,10 @@ def create_app(config: Optional[AppConfig] = None) -> Flask:
         if request.form.get("mode") == "sync":
             job_data = job_manager.run_scan_sync(scan_req)
             return render_template("results.html", active_nav="results", **job_data)
+
+        if cfg.is_vercel:
+            job_data = job_manager.run_scan_sync(scan_req)
+            return redirect(url_for("scan_view", job_id=job_data["job_id"]))
 
         job_id = job_manager.submit_scan(scan_req)
         return redirect(url_for("scan_view", job_id=job_id))

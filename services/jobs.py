@@ -126,7 +126,8 @@ class ScanJobManager:
         self._executor = ThreadPoolExecutor(max_workers=workers)
         self.results_manager = ResultsManager(
             max_jobs=max_jobs,
-            db_path=config.base_dir / "instance" / "sentinel.db",
+            db_path=config.db_path,
+            database_url=config.database_url,
         )
         self._custom_search_fn = search_fn
 
