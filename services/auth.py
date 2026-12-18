@@ -51,7 +51,7 @@ class AuthStore:
             with self._db.connect() as conn:
                 conn.execute(
                     """
-                    CREATE TABLE IF NOT EXISTS users (
+                    CREATE TABLE IF NOT EXISTS sentinelid_users (
                         user_id TEXT PRIMARY KEY,
                         username TEXT NOT NULL UNIQUE,
                         password_hash TEXT NOT NULL,
@@ -60,8 +60,20 @@ class AuthStore:
                     """
                 )
                 conn.execute(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))"
+                    "CREATE UNIQUE INDEX IF NOT EXISTS idx_sentinelid_users_username_lower ON sentinelid_users (LOWER(username))"
                 )
+                if not self._db.is_postgres:
+                    legacy = conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table' AND name='users'"
+                    ).fetchone()
+                    if legacy:
+                        try:
+                            conn.execute(
+                                "INSERT OR IGNORE INTO sentinelid_users (user_id, username, password_hash, created_at) "
+                                "SELECT user_id, username, password_hash, created_at FROM users"
+                            )
+                        except Exception:
+                            pass
             self._schema_ready = True
 
     def register(self, username: str, password: str) -> User:
@@ -88,13 +100,13 @@ class AuthStore:
             try:
                 with self._db.connect() as conn:
                     existing = conn.execute(
-                        "SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)",
+                        "SELECT 1 FROM sentinelid_users WHERE LOWER(username) = LOWER(?)",
                         (user.username,),
                     ).fetchone()
                     if existing:
                         raise AuthError("An account with that username already exists.")
                     conn.execute(
-                        "INSERT INTO users (user_id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                        "INSERT INTO sentinelid_users (user_id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
                         (user.user_id, user.username, pw_hash, user.created_at),
                     )
             except AuthError:
@@ -115,7 +127,7 @@ class AuthStore:
         with self._lock:
             with self._db.connect() as conn:
                 row = conn.execute(
-                    "SELECT user_id, username, password_hash, created_at FROM users WHERE LOWER(username) = LOWER(?)",
+                    "SELECT user_id, username, password_hash, created_at FROM sentinelid_users WHERE LOWER(username) = LOWER(?)",
                     (clean_user,),
                 ).fetchone()
         if not row:
@@ -133,7 +145,7 @@ class AuthStore:
         with self._lock:
             with self._db.connect() as conn:
                 row = conn.execute(
-                    "SELECT user_id, username, created_at FROM users WHERE user_id = ?",
+                    "SELECT user_id, username, created_at FROM sentinelid_users WHERE user_id = ?",
                     (user_id,),
                 ).fetchone()
         if not row:

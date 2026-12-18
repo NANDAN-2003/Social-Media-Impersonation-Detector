@@ -147,7 +147,7 @@ class ResultsManager:
         with self._db.connect() as conn:
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS scan_jobs (
+                CREATE TABLE IF NOT EXISTS sentinelid_scan_jobs (
                     job_id TEXT PRIMARY KEY,
                     owner_id TEXT NOT NULL DEFAULT '',
                     created_at DOUBLE PRECISION NOT NULL,
@@ -155,15 +155,21 @@ class ResultsManager:
                 )
                 """
             )
-            try:
-                conn.execute(
-                    "ALTER TABLE scan_jobs ADD COLUMN owner_id TEXT NOT NULL DEFAULT ''"
-                )
-            except Exception:
-                pass
             conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_scan_jobs_owner_created ON scan_jobs (owner_id, created_at DESC)"
+                "CREATE INDEX IF NOT EXISTS idx_sentinelid_scan_jobs_owner_created ON sentinelid_scan_jobs (owner_id, created_at DESC)"
             )
+            if not self._db.is_postgres:
+                legacy = conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='scan_jobs'"
+                ).fetchone()
+                if legacy:
+                    try:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO sentinelid_scan_jobs (job_id, owner_id, created_at, state_json) "
+                            "SELECT job_id, COALESCE(owner_id, ''), created_at, state_json FROM scan_jobs"
+                        )
+                    except Exception:
+                        pass
         self._schema_ready = True
 
     def _load_from_db(self) -> None:
@@ -172,7 +178,7 @@ class ResultsManager:
         try:
             with self._db.connect() as conn:
                 rows = conn.execute(
-                    "SELECT state_json FROM scan_jobs ORDER BY created_at DESC LIMIT ?",
+                    "SELECT state_json FROM sentinelid_scan_jobs ORDER BY created_at DESC LIMIT ?",
                     (self._max_jobs,),
                 ).fetchall()
             for (raw_json,) in rows:
@@ -195,7 +201,7 @@ class ResultsManager:
             with self._db.connect() as conn:
                 conn.execute(
                     """
-                    INSERT INTO scan_jobs (job_id, owner_id, created_at, state_json)
+                    INSERT INTO sentinelid_scan_jobs (job_id, owner_id, created_at, state_json)
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT(job_id) DO UPDATE SET
                         owner_id = excluded.owner_id,
@@ -203,7 +209,7 @@ class ResultsManager:
                     """
                     if not self._db.is_postgres
                     else """
-                    INSERT INTO scan_jobs (job_id, owner_id, created_at, state_json)
+                    INSERT INTO sentinelid_scan_jobs (job_id, owner_id, created_at, state_json)
                     VALUES (?, ?, ?, ?)
                     ON CONFLICT (job_id) DO UPDATE SET
                         owner_id = EXCLUDED.owner_id,
@@ -220,7 +226,7 @@ class ResultsManager:
         try:
             self._ensure_schema()
             with self._db.connect() as conn:
-                conn.execute("DELETE FROM scan_jobs WHERE job_id = ?", (job_id,))
+                conn.execute("DELETE FROM sentinelid_scan_jobs WHERE job_id = ?", (job_id,))
         except Exception as exc:
             logger.warning("Failed to delete job %s: %s", job_id, exc)
 
@@ -230,7 +236,7 @@ class ResultsManager:
         self._ensure_schema()
         with self._db.connect() as conn:
             row = conn.execute(
-                "SELECT state_json FROM scan_jobs WHERE job_id = ?",
+                "SELECT state_json FROM sentinelid_scan_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
         return _deserialize_job(row[0]) if row else None
@@ -242,12 +248,12 @@ class ResultsManager:
         with self._db.connect() as conn:
             if owner_id is None:
                 rows = conn.execute(
-                    "SELECT state_json FROM scan_jobs ORDER BY created_at DESC LIMIT ?",
+                    "SELECT state_json FROM sentinelid_scan_jobs ORDER BY created_at DESC LIMIT ?",
                     (self._max_jobs,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT state_json FROM scan_jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?",
+                    "SELECT state_json FROM sentinelid_scan_jobs WHERE owner_id = ? ORDER BY created_at DESC LIMIT ?",
                     (owner_id, self._max_jobs),
                 ).fetchall()
         states: List[JobState] = []

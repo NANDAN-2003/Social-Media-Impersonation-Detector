@@ -68,7 +68,7 @@ class SettingsStore:
         with self._db.connect() as conn:
             conn.execute(
                 """
-                CREATE TABLE IF NOT EXISTS user_settings (
+                CREATE TABLE IF NOT EXISTS sentinelid_user_settings (
                     owner_key TEXT PRIMARY KEY,
                     settings_json TEXT NOT NULL,
                     updated_at DOUBLE PRECISION NOT NULL
@@ -84,7 +84,7 @@ class SettingsStore:
                     self._ensure_schema()
                     with self._db.connect() as conn:
                         row = conn.execute(
-                            "SELECT settings_json FROM user_settings WHERE owner_key = ?",
+                            "SELECT settings_json FROM sentinelid_user_settings WHERE owner_key = ?",
                             (self.owner_key,),
                         ).fetchone()
                     if not row:
@@ -115,7 +115,7 @@ class SettingsStore:
                 with self._db.connect() as conn:
                     conn.execute(
                         """
-                        INSERT INTO user_settings (owner_key, settings_json, updated_at)
+                        INSERT INTO sentinelid_user_settings (owner_key, settings_json, updated_at)
                         VALUES (?, ?, ?)
                         ON CONFLICT (owner_key) DO UPDATE SET
                             settings_json = EXCLUDED.settings_json,
