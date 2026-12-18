@@ -18,6 +18,26 @@ logger = logging.getLogger(__name__)
 VALID_REVIEW_STATUSES = {"unreviewed", "legitimate", "suspected", "ignored"}
 
 
+def json_safe(value: Any) -> Any:
+    """Recursively convert NumPy/scalar objects into pure JSON-serializable Python primitives."""
+    if isinstance(value, dict):
+        return {str(k): json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    if hasattr(value, "item") and not isinstance(value, (bytes, bytearray)):
+        try:
+            value = value.item()
+        except Exception:
+            pass
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        return float(value)
+    return value
+
+
 @dataclass
 class JobState:
     """Thread-safe state container for an investigation scan job."""
@@ -67,8 +87,8 @@ class JobState:
             "uploaded_image_b64": self.uploaded_image_b64,
             "uploaded_image_mime": self.uploaded_image_mime,
             "detection_config": dict(self.detection_config),
-            "results": list(self.results),
-            "created_at": self.created_at,
+            "results": json_safe(list(self.results)),
+            "created_at": float(self.created_at),
             "detected_at": self.detected_at,
             "summary": summary,
         }
@@ -171,7 +191,7 @@ class ResultsManager:
             return
         try:
             self._ensure_schema()
-            payload = json.dumps(asdict(state))
+            payload = json.dumps(json_safe(asdict(state)))
             with self._db.connect() as conn:
                 conn.execute(
                     """

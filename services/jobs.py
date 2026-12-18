@@ -23,7 +23,7 @@ from scraper.facebook_scraper import FacebookScraper
 from scraper.instagram_scraper import InstagramScraper
 from scraper.twitter_scraper import TwitterScraper
 from services.reporting import get_reporting_guidance
-from services.results_manager import JobState, ResultsManager
+from services.results_manager import JobState, ResultsManager, json_safe
 from services.scoring import (
     CandidateAccountData,
     DetectionConfig,
@@ -944,7 +944,7 @@ class ScanJobManager:
         assessment,
     ) -> Dict[str, Any]:
         guidance = get_reporting_guidance(cand_data.platform)
-        return {
+        return json_safe({
             "candidate_id": cand_id,
             "url": cand_data.url,
             "platform": cand_data.platform,
@@ -991,4 +991,4 @@ class ScanJobManager:
             "reporting_url": guidance["url"],
             "reporting_label": guidance["label"],
             "reporting_instructions": guidance["instructions"],
-        }
+        })

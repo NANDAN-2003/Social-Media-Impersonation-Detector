@@ -91,10 +91,10 @@ def _center_crop(img: Image.Image, ratio: float) -> Image.Image:
 
 
 def _hash_similarity(img1: Image.Image, img2: Image.Image) -> float:
-    phash_sim = max(0.0, 1.0 - ((imagehash.phash(img1) - imagehash.phash(img2)) / 64.0))
-    dhash_sim = max(0.0, 1.0 - ((imagehash.dhash(img1) - imagehash.dhash(img2)) / 64.0))
-    ahash_sim = max(0.0, 1.0 - ((imagehash.average_hash(img1) - imagehash.average_hash(img2)) / 64.0))
-    return round(((0.45 * phash_sim) + (0.35 * dhash_sim) + (0.20 * ahash_sim)) * 100.0, 1)
+    phash_sim = max(0.0, 1.0 - (float(imagehash.phash(img1) - imagehash.phash(img2)) / 64.0))
+    dhash_sim = max(0.0, 1.0 - (float(imagehash.dhash(img1) - imagehash.dhash(img2)) / 64.0))
+    ahash_sim = max(0.0, 1.0 - (float(imagehash.average_hash(img1) - imagehash.average_hash(img2)) / 64.0))
+    return float(round(((0.45 * phash_sim) + (0.35 * dhash_sim) + (0.20 * ahash_sim)) * 100.0, 1))
 
 
 def _structural_similarity(img1: Image.Image, img2: Image.Image) -> float:
@@ -107,7 +107,7 @@ def _structural_similarity(img1: Image.Image, img2: Image.Image) -> float:
     c2 = (0.03 * 255) ** 2
     denom = (mean1**2 + mean2**2 + c1) * (var1 + var2 + c2)
     ssim = ((2 * mean1 * mean2 + c1) * (2 * cov + c2)) / denom if denom > 0 else 0.0
-    return round(max(0.0, min(1.0, ssim)) * 100.0, 1)
+    return float(round(max(0.0, min(1.0, float(ssim))) * 100.0, 1))
 
 
 def _normalized_pixel_digest(img: Image.Image) -> str:
@@ -176,8 +176,8 @@ class ImageMatcher:
                     (0.65 * _hash_similarity(a, b)) + (0.35 * _structural_similarity(a, b))
                     for a, b in crop_pairs
                 ]
-                full_blended = crop_scores[0]
-                crop_resilient = round(max(crop_scores), 1)
+                full_blended = float(crop_scores[0])
+                crop_resilient = float(round(float(max(crop_scores)), 1))
         except (UnidentifiedImageError, OSError) as exc:
             logger.warning("ImageMatcher failed to decode image: %s", exc)
             return ImageMatchDetails(
@@ -192,14 +192,14 @@ class ImageMatcher:
                 explanation="Image file could not be decoded.",
             )
 
-        exact_match = pixel_exact or (full_perceptual >= 99.0 and full_structural >= 98.0)
+        exact_match = bool(pixel_exact or (full_perceptual >= 99.0 and full_structural >= 98.0))
         if exact_match:
             overall = 100.0
             match_type = "exact"
             is_match = True
             explanation = "Exact or near-identical image match (hash and structure match)."
         elif self.strategy == "exact":
-            overall = round(full_blended, 1)
+            overall = float(round(float(full_blended), 1))
             match_type = "none"
             is_match = False
             explanation = (
@@ -207,8 +207,8 @@ class ImageMatcher:
                 f"perceptual {full_perceptual}%)."
             )
         else:
-            overall = crop_resilient
-            is_match = overall >= self.threshold
+            overall = float(crop_resilient)
+            is_match = bool(overall >= self.threshold)
             match_type = "perceptual" if is_match else "none"
             if is_match:
                 explanation = (
@@ -319,13 +319,15 @@ class FacialSimilarityMatcher:
                 explanation="No detectable face in one or both images (e.g. logo, graphic, or obscured face).",
             )
 
-        best_distance = min(
-            float(face_recognition.face_distance([e1], e2)[0])
-            for e1 in enc1
-            for e2 in enc2
+        best_distance = float(
+            min(
+                float(face_recognition.face_distance([e1], e2)[0])
+                for e1 in enc1
+                for e2 in enc2
+            )
         )
-        within = best_distance < self.tolerance
-        sim_pct = distance_to_similarity_pct(best_distance)
+        within = bool(best_distance < self.tolerance)
+        sim_pct = float(distance_to_similarity_pct(best_distance))
         if within:
             explanation = (
                 f"Facial similarity indicator: within tolerance (distance {best_distance:.3f} < "
@@ -398,18 +400,40 @@ def compare_profile_images(
 
     return ImageComparisonResult(
         status=top_status,
-        face_available=face_details.available,
-        face_match=face_details.within_tolerance,
-        face_distance=face_details.distance,
-        face_similarity_pct=face_details.similarity_pct,
-        perceptual_similarity_pct=img_details.perceptual_score,
-        structural_similarity_pct=img_details.structural_score,
-        combined_visual_pct=combined_pct,
+        face_available=bool(face_details.available),
+        face_match=(
+            bool(face_details.within_tolerance)
+            if face_details.within_tolerance is not None
+            else None
+        ),
+        face_distance=(
+            float(face_details.distance) if face_details.distance is not None else None
+        ),
+        face_similarity_pct=(
+            float(face_details.similarity_pct)
+            if face_details.similarity_pct is not None
+            else None
+        ),
+        perceptual_similarity_pct=(
+            float(img_details.perceptual_score)
+            if img_details.perceptual_score is not None
+            else None
+        ),
+        structural_similarity_pct=(
+            float(img_details.structural_score)
+            if img_details.structural_score is not None
+            else None
+        ),
+        combined_visual_pct=float(combined_pct) if combined_pct is not None else None,
         explanation=explanation,
-        exact_match=img_details.exact_match,
+        exact_match=bool(img_details.exact_match),
         image_match_type=img_details.match_type,
-        crop_resilient_pct=img_details.crop_resilient_score,
-        image_match=img_details.is_match,
+        crop_resilient_pct=(
+            float(img_details.crop_resilient_score)
+            if img_details.crop_resilient_score is not None
+            else None
+        ),
+        image_match=bool(img_details.is_match),
         facial_status=face_details.status,
     )
 
