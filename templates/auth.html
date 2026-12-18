@@ -8,6 +8,38 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="{{ url_for('static', filename='css/app.css') }}">
+  <style>
+    .auth-shell {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background:
+        linear-gradient(115deg, rgba(4, 9, 20, 0.25) 0%, rgba(4, 9, 20, 0.68) 60%, rgba(4, 9, 20, 0.85) 100%),
+        url("{{ url_for('static', filename='img/login-bg.jpg') }}") center center / cover no-repeat fixed;
+    }
+    @media (min-width: 920px) {
+      .auth-shell {
+        justify-content: flex-end;
+        padding-right: clamp(48px, 10vw, 160px);
+      }
+    }
+    .auth-card {
+      width: 100%;
+      max-width: 440px;
+      padding: 28px;
+      background: rgba(13, 20, 36, 0.78);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+    }
+    html[data-theme="light"] .auth-card {
+      background: rgba(255, 255, 255, 0.88);
+      border-color: rgba(37, 99, 235, 0.24);
+    }
+  </style>
   <script>
     (function () {
       const saved = localStorage.getItem("sentinel_theme");
@@ -18,8 +50,8 @@
   </script>
 </head>
 <body>
-  <main style="min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;">
-    <section class="card" style="width: 100%; max-width: 440px; padding: 28px;">
+  <main class="auth-shell">
+    <section class="card auth-card">
       <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 18px;">
         <div class="brand-mark" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
